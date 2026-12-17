@@ -26,6 +26,9 @@ pub struct Config {
     pub include_shorts: bool,
     /// Enviar para o archive.org depois de baixar.
     pub upload: bool,
+    /// Máximo de vídeos baixados por rodada (0 = sem limite). Baixar muitos
+    /// seguidos faz o YouTube pedir verificação anti-robô.
+    pub max_per_run: u32,
 }
 
 impl Default for Config {
@@ -42,6 +45,7 @@ impl Default for Config {
             sub_langs: "pt,pt-BR,en".into(),
             include_shorts: true,
             upload: true,
+            max_per_run: 10,
         }
     }
 }

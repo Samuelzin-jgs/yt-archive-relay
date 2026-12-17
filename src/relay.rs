@@ -49,8 +49,10 @@ pub fn run_once(cfg: &Config) -> Result<()> {
 
     log!("início — canal {}", cfg.channel_base());
     match download(cfg) {
-        Ok(true) => log!("download concluído"),
-        Ok(false) => log!("yt-dlp terminou com erros (vídeos com falha serão tentados de novo)"),
+        Ok(Outcome::Done) => log!("download concluído"),
+        Ok(Outcome::Limit) => log!("limite de {} vídeos por rodada atingido; o resto vai na próxima", cfg.max_per_run),
+        Ok(Outcome::Blocked) => log!("YouTube pediu verificação anti-robô {BOT_ERRORS_TO_STOP}x seguidas; rodada interrompida, tento de novo na próxima"),
+        Ok(Outcome::Errors) => log!("yt-dlp terminou com erros (vídeos com falha serão tentados de novo)"),
         Err(e) => log!("falha ao rodar o yt-dlp: {e:#}"),
     }
     if cfg.upload {
@@ -70,7 +72,27 @@ pub fn ytdlp_cookie_args(cfg: &Config) -> Vec<String> {
     if b.is_empty() { vec![] } else { vec!["--cookies-from-browser".into(), b.into()] }
 }
 
-fn download(cfg: &Config) -> Result<bool> {
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    /// Nada mais para baixar.
+    Done,
+    /// Atingiu o limite de vídeos por rodada; o resto fica para a próxima.
+    Limit,
+    /// O YouTube começou a pedir verificação anti-robô; rodada interrompida.
+    Blocked,
+    /// Terminou, mas algum vídeo falhou.
+    Errors,
+}
+
+/// Erros seguidos de verificação anti-robô antes de interromper a rodada.
+const BOT_ERRORS_TO_STOP: usize = 3;
+
+fn download(cfg: &Config) -> Result<Outcome> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let _ = Command::new("yt-dlp").arg("-U").output();
     let base = cfg.channel_base();
     let mut cmd = Command::new("yt-dlp");
@@ -81,13 +103,51 @@ fn download(cfg: &Config) -> Result<bool> {
         .args(["--convert-thumbnails", "jpg", "--write-subs", "--write-auto-subs"])
         .args(["--sub-langs", &cfg.sub_langs, "--embed-metadata"])
         .args(["--download-archive", "baixados.txt", "--no-overwrites", "--ignore-errors"])
-        .args(["--sleep-requests", "1", "--sleep-interval", "3", "--max-sleep-interval", "8"])
-        .args(["--newline", "-o", OUTPUT_TEMPLATE])
-        .arg(format!("{base}/videos"));
+        // pausas generosas: muitos pedidos seguidos fazem o YouTube bloquear a sessão
+        .args(["--sleep-requests", "2", "--sleep-subtitles", "5"])
+        .args(["--sleep-interval", "15", "--max-sleep-interval", "45"])
+        .args(["--newline", "-o", OUTPUT_TEMPLATE]);
+    if cfg.max_per_run > 0 {
+        cmd.args(["--max-downloads", &cfg.max_per_run.to_string()]);
+    }
+    cmd.arg(format!("{base}/videos"));
     if cfg.include_shorts {
         cmd.arg(format!("{base}/shorts"));
     }
-    Ok(cmd.status().context("yt-dlp não encontrado")?.success())
+    let mut child = cmd.stderr(Stdio::piped()).spawn().context("yt-dlp não encontrado")?;
+
+    // repassa o stderr para o log e conta bloqueios seguidos
+    let blocked = Arc::new(AtomicBool::new(false));
+    let stderr = child.stderr.take().unwrap();
+    let pid = child.id();
+    let flag = blocked.clone();
+    let reader = std::thread::spawn(move || {
+        let mut streak = 0;
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            eprintln!("{line}");
+            if line.contains("confirm you") && line.contains("not a bot") {
+                streak += 1;
+                if streak >= BOT_ERRORS_TO_STOP && !flag.swap(true, Ordering::SeqCst) {
+                    let _ = Command::new("kill").arg(pid.to_string()).status();
+                }
+            } else if line.starts_with("ERROR:") {
+                // outro erro não zera nem soma
+            } else if !line.starts_with("WARNING:") {
+                streak = 0;
+            }
+        }
+    });
+    let status = child.wait()?;
+    let _ = reader.join();
+    Ok(if blocked.load(Ordering::SeqCst) {
+        Outcome::Blocked
+    } else {
+        match status.code() {
+            Some(0) => Outcome::Done,
+            Some(101) => Outcome::Limit, // --max-downloads atingido
+            _ => Outcome::Errors,
+        }
+    })
 }
 
 fn read_set(p: &Path, last_word: bool) -> HashSet<String> {

@@ -313,6 +313,12 @@ impl App {
             ui.label("Verificar a cada");
             ui.add(egui::Slider::new(&mut self.cfg.interval_min, 5..=360).suffix(" min"));
             ui.end_row();
+            ui.label("Vídeos por rodada");
+            ui.add(egui::Slider::new(&mut self.cfg.max_per_run, 0..=50).custom_formatter(|v, _| {
+                if v == 0.0 { "sem limite".into() } else { format!("{v:.0}") }
+            }))
+            .on_hover_text("Baixar muitos vídeos seguidos faz o YouTube pedir verificação anti-robô. O resto vai nas próximas rodadas.");
+            ui.end_row();
             ui.label("Shorts");
             ui.checkbox(&mut self.cfg.include_shorts, "Incluir a aba de Shorts");
             ui.end_row();
