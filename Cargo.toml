@@ -1,0 +1,18 @@
+[package]
+name = "yt-archive-relay"
+version = "0.1.0"
+edition = "2024"
+description = "Espelha automaticamente um canal do YouTube no archive.org, na melhor qualidade e com o áudio original"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+dirs = "7"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+[profile.release]
+strip = true
+lto = "thin"

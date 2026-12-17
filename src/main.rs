@@ -1,0 +1,56 @@
+mod config;
+mod gui;
+mod relay;
+mod system;
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("run") => relay::run_once(&config::Config::load()),
+        Some(cmd @ ("on" | "off")) => {
+            system::set_enabled(&config::Config::load(), cmd == "on")?;
+            println!("relay {}", if cmd == "on" { "ligado" } else { "desligado" });
+            Ok(())
+        }
+        Some("check") => {
+            let cfg = config::Config::load();
+            println!("Programas faltando: {:?}", system::missing_tools());
+            println!("Navegadores: {:#?}", system::detect_browsers());
+            println!("Conta archive.org: {:?}", system::archive_account());
+            println!("Prefixo: {}", cfg.prefix());
+            match relay::test_cookies(&cfg) {
+                Ok(s) => println!("Cookies OK: {s}"),
+                Err(e) => println!("Cookies FALHOU: {e:#}"),
+            }
+            Ok(())
+        }
+        Some("--version" | "-V") => {
+            println!("yt-archive-relay {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "yt-archive-relay {}\n\nUso:\n  yt-archive-relay        abre a interface\n  yt-archive-relay run    faz uma rodada (download + envio) e sai\n  yt-archive-relay on     liga o relay (timer do systemd)\n  yt-archive-relay off    desliga o relay\n  yt-archive-relay check  testa cookies, conta e programas\n\nConfiguração: {}",
+                env!("CARGO_PKG_VERSION"),
+                config::config_path().display()
+            );
+            Ok(())
+        }
+        _ => {
+            let options = eframe::NativeOptions {
+                viewport: eframe::egui::ViewportBuilder::default()
+                    .with_inner_size([1100.0, 720.0])
+                    .with_min_inner_size([760.0, 480.0])
+                    .with_app_id("yt-archive-relay")
+                    .with_title("YT → archive.org relay"),
+                ..Default::default()
+            };
+            eframe::run_native(
+                "yt-archive-relay",
+                options,
+                Box::new(|_cc| Ok(Box::new(gui::App::new()))),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+    }
+}

@@ -1,0 +1,239 @@
+//! Uma passada do relay: baixa vídeos novos com o yt-dlp e envia ao archive.org com o `ia`.
+
+use crate::config::Config;
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Sempre a melhor qualidade: só formatos DASH (nunca o progressivo de 360p
+/// que o YouTube entrega quando limita a conexão) e o áudio original em vez
+/// das dublagens automáticas.
+pub const FORMAT: &str = "bv*[acodec=none]+ba[format_note*=original]/bv*[acodec=none]+ba";
+pub const SORT: &str = "lang,res,fps,hdr:12,vcodec:av01,acodec,size";
+pub const OUTPUT_TEMPLATE: &str = "%(upload_date)s - %(title).150B [%(id)s]/%(id)s.%(ext)s";
+
+const VIDEO_EXT: &[&str] = &["mkv", "mp4", "webm"];
+
+fn now() -> String {
+    Command::new("date")
+        .arg("+%Y-%m-%d %H:%M:%S")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+macro_rules! log {
+    ($($t:tt)*) => {{ println!("[relay {}] {}", now(), format!($($t)*)); let _ = std::io::stdout().flush(); }};
+}
+
+pub fn run_once(cfg: &Config) -> Result<()> {
+    if cfg.channel_url.trim().is_empty() {
+        bail!("nenhum canal configurado");
+    }
+    fs::create_dir_all(&cfg.output_dir)
+        .with_context(|| format!("criando {}", cfg.output_dir.display()))?;
+
+    let lock = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(cfg.output_dir.join(".relay.lock"))?;
+    if lock.try_lock().is_err() {
+        log!("outra execução já está rodando; saindo");
+        return Ok(());
+    }
+
+    log!("início — canal {}", cfg.channel_base());
+    match download(cfg) {
+        Ok(true) => log!("download concluído"),
+        Ok(false) => log!("yt-dlp terminou com erros (vídeos com falha serão tentados de novo)"),
+        Err(e) => log!("falha ao rodar o yt-dlp: {e:#}"),
+    }
+    if cfg.upload {
+        upload_all(cfg)?;
+    }
+    log!("fim");
+    drop(lock);
+    Ok(())
+}
+
+pub fn ytdlp_cookie_args(cfg: &Config) -> Vec<String> {
+    let b = cfg.cookies_browser.trim();
+    if b.is_empty() { vec![] } else { vec!["--cookies-from-browser".into(), b.into()] }
+}
+
+fn download(cfg: &Config) -> Result<bool> {
+    let _ = Command::new("yt-dlp").arg("-U").output();
+    let base = cfg.channel_base();
+    let mut cmd = Command::new("yt-dlp");
+    cmd.current_dir(&cfg.output_dir)
+        .args(ytdlp_cookie_args(cfg))
+        .args(["-f", FORMAT, "-S", SORT, "--merge-output-format", "mkv"])
+        .args(["--write-info-json", "--write-description", "--write-thumbnail"])
+        .args(["--convert-thumbnails", "jpg", "--write-subs", "--write-auto-subs"])
+        .args(["--sub-langs", &cfg.sub_langs, "--embed-metadata"])
+        .args(["--download-archive", "baixados.txt", "--no-overwrites", "--ignore-errors"])
+        .args(["--sleep-requests", "1", "--sleep-interval", "3", "--max-sleep-interval", "8"])
+        .args(["--newline", "-o", OUTPUT_TEMPLATE])
+        .arg(format!("{base}/videos"));
+    if cfg.include_shorts {
+        cmd.arg(format!("{base}/shorts"));
+    }
+    Ok(cmd.status().context("yt-dlp não encontrado")?.success())
+}
+
+fn read_set(p: &Path, last_word: bool) -> HashSet<String> {
+    fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let w = if last_word { l.split_whitespace().last() } else { Some(l.trim()) };
+            w.filter(|w| !w.is_empty()).map(str::to_string)
+        })
+        .collect()
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct Stats {
+    pub downloaded: usize,
+    pub uploaded: usize,
+}
+
+pub fn stats(cfg: &Config) -> Stats {
+    Stats {
+        downloaded: read_set(&cfg.output_dir.join("baixados.txt"), true).len(),
+        uploaded: read_set(&cfg.output_dir.join("enviados.txt"), false).len(),
+    }
+}
+
+fn upload_all(cfg: &Config) -> Result<()> {
+    let root = &cfg.output_dir;
+    let finished = read_set(&root.join("baixados.txt"), true);
+    let done_path = root.join("enviados.txt");
+    let mut done = read_set(&done_path, false);
+    let prefix = cfg.prefix();
+
+    let mut dirs: Vec<PathBuf> = fs::read_dir(root)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+
+    for dir in dirs {
+        let Some(info_path) = fs::read_dir(&dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.to_string_lossy().ends_with(".info.json"))
+        else {
+            continue;
+        };
+        let info: Value = match fs::read_to_string(&info_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+        {
+            Some(v) => v,
+            None => continue,
+        };
+        let Some(vid) = info["id"].as_str() else { continue };
+        let ident = format!("{prefix}-{vid}");
+        if done.contains(&ident) || !finished.contains(vid) {
+            continue;
+        }
+        let mut files: Vec<PathBuf> = fs::read_dir(&dir)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file())
+            .filter(|p| {
+                let n = p.to_string_lossy();
+                !n.ends_with(".part") && !n.ends_with(".ytdl") && !n.contains(".temp.")
+            })
+            .collect();
+        files.sort();
+        let has_video = files.iter().any(|f| {
+            f.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXT.contains(&e))
+        });
+        if !has_video {
+            log!("pulando {vid}: sem arquivo de vídeo");
+            continue;
+        }
+
+        log!("enviando {ident}: {}", info["title"].as_str().unwrap_or(""));
+        let mut cmd = Command::new("ia");
+        cmd.arg("upload").arg(&ident).args(&files);
+        for (k, v) in metadata(cfg, &info) {
+            cmd.arg("-m").arg(format!("{k}:{v}"));
+        }
+        cmd.args(["--retries", "10", "--sleep", "30", "--checksum"]);
+        let ok = (0..3).any(|attempt| {
+            if attempt > 0 {
+                log!("tentando de novo {ident} (tentativa {})", attempt + 1);
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+            cmd.status().map(|s| s.success()).unwrap_or(false)
+        });
+        if ok {
+            let mut f = OpenOptions::new().create(true).append(true).open(&done_path)?;
+            writeln!(f, "{ident}")?;
+            done.insert(ident);
+        } else {
+            log!("FALHOU o envio de {ident}; tento na próxima rodada");
+        }
+    }
+    Ok(())
+}
+
+fn metadata(cfg: &Config, info: &Value) -> Vec<(String, String)> {
+    let s = |k: &str| info[k].as_str().unwrap_or("").to_string();
+    let url = s("webpage_url");
+    let mut md = vec![
+        ("mediatype".into(), "movies".into()),
+        ("collection".into(), cfg.collection.clone()),
+        ("title".into(), s("title")),
+        ("creator".into(), {
+            let c = s("channel");
+            if c.is_empty() { s("uploader") } else { c }
+        }),
+        ("language".into(), cfg.language.clone()),
+        ("originalurl".into(), url.clone()),
+        ("source".into(), url.clone()),
+    ];
+    let d = s("upload_date");
+    if d.len() == 8 {
+        md.push(("date".into(), format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..])));
+    }
+    let desc = s("description").replace('\n', "<br>");
+    md.push((
+        "description".into(),
+        format!("{desc}<br><br>Original: <a href=\"{url}\">{url}</a>"),
+    ));
+    md.push(("subject".into(), cfg.prefix()));
+    md.push(("subject".into(), "youtube".into()));
+    if let Some(tags) = info["tags"].as_array() {
+        for t in tags.iter().filter_map(Value::as_str).take(20) {
+            md.push(("subject".into(), t.to_string()));
+        }
+    }
+    md.retain(|(_, v)| !v.is_empty());
+    md
+}
+
+/// Testa os cookies: extrai o vídeo mais recente do canal sem baixar.
+pub fn test_cookies(cfg: &Config) -> Result<String> {
+    let out = Command::new("yt-dlp")
+        .args(ytdlp_cookie_args(cfg))
+        .args(["-s", "--playlist-items", "1", "-f", FORMAT, "-S", SORT])
+        .args(["--print", "%(title)s — %(resolution)s, áudio: %(format_note)s"])
+        .arg(format!("{}/videos", cfg.channel_base()))
+        .output()
+        .context("yt-dlp não encontrado")?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() && !stdout.is_empty() {
+        Ok(stdout)
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or(err.trim());
+        bail!("{line}")
+    }
+}
