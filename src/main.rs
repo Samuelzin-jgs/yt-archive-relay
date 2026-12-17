@@ -22,6 +22,10 @@ fn main() -> anyhow::Result<()> {
                 Ok(s) => println!("Cookies OK: {s}"),
                 Err(e) => println!("Cookies FALHOU: {e:#}"),
             }
+            match relay::compute_sync(&cfg) {
+                Ok(s) => println!("Sincronização: {} de {} no archive.org ({} baixados)", s.archived, s.channel, s.local),
+                Err(e) => println!("Sincronização FALHOU: {e:#}"),
+            }
             Ok(())
         }
         Some("--version" | "-V") => {

@@ -56,6 +56,10 @@ pub fn run_once(cfg: &Config) -> Result<()> {
     if cfg.upload {
         upload_all(cfg)?;
     }
+    match compute_sync(cfg) {
+        Ok(s) => log!("sincronização: {} de {} vídeos no archive.org", s.archived, s.channel),
+        Err(e) => log!("não consegui calcular a sincronização: {e:#}"),
+    }
     log!("fim");
     drop(lock);
     Ok(())
@@ -236,4 +240,91 @@ pub fn test_cookies(cfg: &Config) -> Result<String> {
         let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or(err.trim());
         bail!("{line}")
     }
+}
+
+/// Quanto do canal já está no archive.org.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SyncInfo {
+    /// Vídeos no canal (vídeos + shorts, se ativado).
+    pub channel: usize,
+    /// Desses, quantos já têm item no archive.org.
+    pub archived: usize,
+    /// Desses, quantos já estão baixados localmente.
+    pub local: usize,
+    /// Quando foi verificado.
+    pub checked: String,
+}
+
+fn sync_path(cfg: &Config) -> PathBuf {
+    cfg.output_dir.join("sync.json")
+}
+
+pub fn load_sync(cfg: &Config) -> Option<SyncInfo> {
+    serde_json::from_str(&fs::read_to_string(sync_path(cfg)).ok()?).ok()
+}
+
+/// Idade do último cálculo, em segundos.
+pub fn sync_age(cfg: &Config) -> Option<u64> {
+    let m = fs::metadata(sync_path(cfg)).ok()?.modified().ok()?;
+    m.elapsed().ok().map(|d| d.as_secs())
+}
+
+fn channel_ids(cfg: &Config) -> Result<HashSet<String>> {
+    let base = cfg.channel_base();
+    let mut ids = HashSet::new();
+    let mut tabs = vec![format!("{base}/videos")];
+    if cfg.include_shorts {
+        tabs.push(format!("{base}/shorts"));
+    }
+    for (i, tab) in tabs.iter().enumerate() {
+        let out = Command::new("yt-dlp")
+            .args(ytdlp_cookie_args(cfg))
+            .args(["--flat-playlist", "--print", "id", tab])
+            .output()
+            .context("yt-dlp não encontrado")?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        // a aba de vídeos é obrigatória; a de shorts pode não existir
+        if i == 0 && (!out.status.success() || text.trim().is_empty()) {
+            let err = String::from_utf8_lossy(&out.stderr);
+            bail!("{}", err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("falha ao listar o canal"));
+        }
+        ids.extend(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from));
+    }
+    Ok(ids)
+}
+
+fn archive_ids(cfg: &Config) -> Result<HashSet<String>> {
+    let prefix = format!("{}-", cfg.prefix());
+    let out = Command::new("ia")
+        .args(["search", &format!("identifier:{prefix}*"), "--itemlist"])
+        .output()
+        .context("ia não encontrado")?;
+    if !out.status.success() {
+        bail!("ia search: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix(&prefix).map(String::from))
+        .collect())
+}
+
+/// Consulta o canal e o archive.org e grava o resultado em sync.json.
+pub fn compute_sync(cfg: &Config) -> Result<SyncInfo> {
+    let channel = channel_ids(cfg)?;
+    let archived = archive_ids(cfg)?;
+    // itens enviados agora podem ainda não ter entrado no índice de busca
+    let sent: HashSet<String> = read_set(&cfg.output_dir.join("enviados.txt"), false)
+        .into_iter()
+        .filter_map(|s| s.strip_prefix(&format!("{}-", cfg.prefix())).map(String::from))
+        .collect();
+    let local = read_set(&cfg.output_dir.join("baixados.txt"), true);
+    let info = SyncInfo {
+        channel: channel.len(),
+        archived: channel.iter().filter(|id| archived.contains(*id) || sent.contains(*id)).count(),
+        local: channel.iter().filter(|id| local.contains(*id)).count(),
+        checked: now(),
+    };
+    fs::create_dir_all(&cfg.output_dir)?;
+    fs::write(sync_path(cfg), serde_json::to_string_pretty(&info)?)?;
+    Ok(info)
 }

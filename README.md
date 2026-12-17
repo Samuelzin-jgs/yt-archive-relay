@@ -19,6 +19,7 @@ escolher o navegador dos cookies e configurar a conta do archive.org.
 - **Conta do archive.org** configurada pela interface (a senha não é salva — só as chaves S3 do `ia`).
 - Metadados completos: título, descrição, data original, tags, link do vídeo, thumbnail,
   legendas e o `.info.json` do yt-dlp.
+- **Barra de sincronização**: quantos vídeos do canal já estão no archive.org (atualiza a cada rodada e a cada 15 min).
 - Retoma de onde parou (`baixados.txt` / `enviados.txt`) e nunca envia duas vezes.
 - Opção de continuar rodando mesmo sem estar logado no PC (`loginctl enable-linger`).
 

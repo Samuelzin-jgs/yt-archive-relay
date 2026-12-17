@@ -9,6 +9,7 @@ enum Msg {
     Error(String),
     LoggedIn(String),
     CookieTest(Result<String, String>),
+    Sync(Result<relay::SyncInfo, String>),
 }
 
 pub struct App {
@@ -27,6 +28,9 @@ pub struct App {
     cookie_result: Option<Result<String, String>>,
     missing: Vec<&'static str>,
     confirm_logout: bool,
+    sync: Option<relay::SyncInfo>,
+    sync_busy: bool,
+    sync_error: Option<String>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -51,6 +55,9 @@ impl App {
             cookie_result: None,
             missing: system::missing_tools(),
             confirm_logout: false,
+            sync: None,
+            sync_busy: false,
+            sync_error: None,
             tx,
             rx,
         };
@@ -63,7 +70,13 @@ impl App {
         self.stats = relay::stats(&self.saved);
         self.account = system::archive_account();
         self.log_tail = tail(&self.saved.log_path(), 400);
+        self.sync = relay::load_sync(&self.saved);
         self.last_poll = Instant::now();
+        // recalcula sozinho a cada 15 min (o relay também atualiza ao fim de cada rodada)
+        let stale = relay::sync_age(&self.saved).is_none_or(|a| a > 15 * 60);
+        if stale && self.sync_error.is_none() {
+            self.refresh_sync();
+        }
     }
 
     fn report<T>(&mut self, r: anyhow::Result<T>, ok: &str) {
@@ -81,6 +94,69 @@ impl App {
             self.saved = self.cfg.clone();
         }
         self.report(r, "Configuração salva.");
+    }
+
+    fn refresh_sync(&mut self) {
+        if self.sync_busy || self.saved.channel_url.trim().is_empty() {
+            return;
+        }
+        self.sync_busy = true;
+        self.sync_error = None;
+        let cfg = self.saved.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Sync(relay::compute_sync(&cfg).map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    fn sync_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Sincronização");
+            match &self.sync {
+                Some(s) if s.channel > 0 => {
+                    let frac = s.archived as f32 / s.channel as f32;
+                    let done = s.archived >= s.channel;
+                    let color = if done {
+                        egui::Color32::from_rgb(60, 180, 90)
+                    } else {
+                        egui::Color32::from_rgb(70, 130, 220)
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(ui.available_width() - 150.0)
+                            .fill(color)
+                            .text(format!(
+                                "{} de {} vídeos no archive.org ({:.0}%)",
+                                s.archived,
+                                s.channel,
+                                frac * 100.0
+                            )),
+                    );
+                }
+                _ => {
+                    ui.label(egui::RichText::new("ainda não calculada").weak());
+                }
+            }
+            if self.sync_busy {
+                ui.spinner();
+            } else if ui.button("Atualizar").on_hover_text("Consulta o canal e o archive.org agora").clicked() {
+                self.refresh_sync();
+            }
+        });
+        if let Some(s) = &self.sync {
+            let falta = s.channel.saturating_sub(s.archived);
+            ui.label(
+                egui::RichText::new(format!(
+                    "No canal: {}  ·  No archive.org: {}  ·  Baixados: {}  ·  Faltam: {}  ·  verificado em {}",
+                    s.channel, s.archived, s.local, falta, s.checked
+                ))
+                .small()
+                .weak(),
+            );
+        }
+        if let Some(e) = &self.sync_error {
+            ui.colored_label(egui::Color32::from_rgb(220, 80, 80), format!("Sincronização: {e}"));
+        }
     }
 
     fn spawn(&mut self, f: impl FnOnce() -> Msg + Send + 'static) {
@@ -110,6 +186,14 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         while let Ok(m) = self.rx.try_recv() {
+            if let Msg::Sync(r) = m {
+                self.sync_busy = false;
+                match r {
+                    Ok(s) => self.sync = Some(s),
+                    Err(e) => self.sync_error = Some(e),
+                }
+                continue;
+            }
             self.busy = false;
             match m {
                 Msg::Info(s) => self.message = Some((true, s)),
@@ -119,6 +203,7 @@ impl eframe::App for App {
                     self.message = Some((true, format!("Conta do archive.org configurada. {s}")));
                 }
                 Msg::CookieTest(r) => self.cookie_result = Some(r),
+                Msg::Sync(_) => {}
             }
             self.poll();
         }
@@ -174,6 +259,8 @@ impl eframe::App for App {
                 ui.separator();
                 ui.label(format!("Baixados: {}  ·  Enviados: {}", self.stats.downloaded, self.stats.uploaded));
             });
+            ui.add_space(4.0);
+            self.sync_ui(ui);
             if !self.missing.is_empty() {
                 ui.colored_label(
                     egui::Color32::from_rgb(220, 160, 40),
