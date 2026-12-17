@@ -431,6 +431,10 @@ impl App {
             ui.label("Enviar");
             ui.checkbox(&mut self.cfg.upload, "Subir para o archive.org");
             ui.end_row();
+            ui.label("Espaço");
+            ui.add_enabled(self.cfg.upload, egui::Checkbox::new(&mut self.cfg.delete_after_upload, "Apagar vídeo local depois de enviado"))
+                .on_hover_text("Só apaga quando o MD5 do arquivo no archive.org confere com o local. Thumbnail, legendas e metadados ficam.");
+            ui.end_row();
             ui.label("Prefixo do item");
             let hint = self.cfg.prefix();
             ui.add(egui::TextEdit::singleline(&mut self.cfg.id_prefix).hint_text(hint));

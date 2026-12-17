@@ -57,6 +57,9 @@ pub fn run_once(cfg: &Config) -> Result<()> {
     }
     if cfg.upload {
         upload_all(cfg)?;
+        if cfg.delete_after_upload {
+            cleanup(cfg);
+        }
     }
     match compute_sync(cfg) {
         Ok(s) => log!("sincronização: {} de {} vídeos no archive.org", s.archived, s.channel),
@@ -387,4 +390,73 @@ pub fn compute_sync(cfg: &Config) -> Result<SyncInfo> {
     fs::create_dir_all(&cfg.output_dir)?;
     fs::write(sync_path(cfg), serde_json::to_string_pretty(&info)?)?;
     Ok(info)
+}
+
+fn md5_local(p: &Path) -> Option<String> {
+    let out = Command::new("md5sum").arg(p).output().ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or("").to_string()
+    })
+}
+
+fn md5_remote(ident: &str) -> Option<std::collections::HashMap<String, String>> {
+    let out = Command::new("ia").args(["list", ident, "-c", "name,md5"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| l.split_once('\t').map(|(n, m)| (n.to_string(), m.trim().to_string())))
+            .collect(),
+    )
+}
+
+/// Apaga o vídeo local dos itens já enviados, mas só quando o MD5 do arquivo
+/// no archive.org confere com o local. Metadados, thumbnail e legendas ficam.
+fn cleanup(cfg: &Config) {
+    let root = &cfg.output_dir;
+    let prefix = format!("{}-", cfg.prefix());
+    let sent = read_set(&root.join("enviados.txt"), false);
+    let Ok(entries) = fs::read_dir(root) else { return };
+    let mut freed = 0u64;
+    for dir in entries.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()) {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let Some(vid) = name.rsplit_once('[').map(|(_, r)| r.trim_end_matches(']').to_string()) else {
+            continue;
+        };
+        let ident = format!("{prefix}{vid}");
+        if !sent.contains(&ident) {
+            continue;
+        }
+        let videos: Vec<PathBuf> = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|f| f.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXT.contains(&e)))
+            .collect();
+        if videos.is_empty() {
+            continue;
+        }
+        let Some(remote) = md5_remote(&ident) else {
+            log!("limpeza: não consegui consultar {ident}; mantenho o vídeo local");
+            continue;
+        };
+        for f in videos {
+            let fname = f.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let local = md5_local(&f);
+            if local.is_some() && local.as_ref() == remote.get(&fname) {
+                let size = fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                if fs::remove_file(&f).is_ok() {
+                    freed += size;
+                    log!("limpeza: apagado {fname} (MD5 confere com o archive.org)");
+                }
+            } else {
+                log!("limpeza: mantido {fname} — ainda não confere com o archive.org");
+            }
+        }
+    }
+    if freed > 0 {
+        log!("limpeza: {:.2} GiB liberados", freed as f64 / (1u64 << 30) as f64);
+    }
 }

@@ -29,6 +29,8 @@ pub struct Config {
     /// Máximo de vídeos baixados por rodada (0 = sem limite). Baixar muitos
     /// seguidos faz o YouTube pedir verificação anti-robô.
     pub max_per_run: u32,
+    /// Apagar o vídeo local depois de confirmar (MD5) que ele está no archive.org.
+    pub delete_after_upload: bool,
 }
 
 impl Default for Config {
@@ -46,6 +48,7 @@ impl Default for Config {
             include_shorts: true,
             upload: true,
             max_per_run: 10,
+            delete_after_upload: false,
         }
     }
 }

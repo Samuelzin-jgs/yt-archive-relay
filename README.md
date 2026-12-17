@@ -21,6 +21,7 @@ escolher o navegador dos cookies e configurar a conta do archive.org.
   legendas e o `.info.json` do yt-dlp.
 - **Barra de sincronização**: quantos vídeos do canal já estão no archive.org (atualiza a cada rodada e a cada 15 min).
 - **Anti-bloqueio**: limite de vídeos por rodada (padrão 10), pausas longas entre downloads, e a rodada para sozinha se o YouTube pedir verificação anti-robô 3x seguidas.
+- **Libera espaço** (opcional): apaga o vídeo local depois que o MD5 do arquivo no archive.org confere com o local.
 - Retoma de onde parou (`baixados.txt` / `enviados.txt`) e nunca envia duas vezes.
 - Opção de continuar rodando mesmo sem estar logado no PC (`loginctl enable-linger`).
 
