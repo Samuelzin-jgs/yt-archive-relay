@@ -48,7 +48,10 @@ fn main() -> anyhow::Result<()> {
             eframe::run_native(
                 "yt-archive-relay",
                 options,
-                Box::new(|_cc| Ok(Box::new(gui::App::new()))),
+                Box::new(|cc| {
+                    gui::install_fonts(&cc.egui_ctx);
+                    Ok(Box::new(gui::App::new()))
+                }),
             )
             .map_err(|e| anyhow::anyhow!("{e}"))
         }

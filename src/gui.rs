@@ -101,6 +101,8 @@ fn tail(p: &std::path::Path, n: usize) -> String {
         // barras de progresso do yt-dlp viram uma linha só
         .map(|l| l.rsplit('\r').next().unwrap_or(l))
         .collect();
+    let clean = |l: &str| l.chars().filter(|c| !c.is_control() || *c == '\t').collect::<String>();
+    let lines: Vec<String> = lines.into_iter().map(clean).collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
@@ -371,5 +373,52 @@ impl App {
             ui.label(egui::RichText::new("Há mudanças não salvas.").small().color(egui::Color32::from_rgb(220, 160, 40)));
         }
         let _ = Msg::Info(String::new());
+    }
+}
+
+/// Usa fontes do sistema (via fontconfig): a fonte padrão do egui não tem
+/// vários símbolos (→, ●, ⧸, █, ｜…) que aparecem na interface e no log.
+pub fn install_fonts(ctx: &egui::Context) {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    use egui::{FontData, FontFamily};
+
+    let find = |family: &str| -> Option<std::path::PathBuf> {
+        let out = std::process::Command::new("fc-match")
+            .args(["-f", "%{family}\n%{file}", family])
+            .output()
+            .ok()?;
+        let s = String::from_utf8_lossy(&out.stdout);
+        let (got, file) = s.split_once('\n')?;
+        // fc-match sempre devolve algo; só aceita se for a família pedida
+        let norm = |x: &str| x.to_lowercase().replace(' ', "");
+        let wanted = norm(family);
+        got.split(',').any(|f| norm(f) == wanted).then(|| file.into())
+    };
+    let load = |name: &str, families: &[&str], targets: Vec<(FontFamily, FontPriority)>| -> bool {
+        let Some(path) = families.iter().find_map(|f| find(f)) else { return false };
+        let Ok(bytes) = std::fs::read(&path) else { return false };
+        ctx.add_font(FontInsert::new(
+            name,
+            FontData::from_owned(bytes),
+            targets
+                .into_iter()
+                .map(|(family, priority)| InsertFontFamily { family, priority })
+                .collect(),
+        ));
+        true
+    };
+    use FontFamily::{Monospace, Proportional};
+    use FontPriority::{Highest, Lowest};
+    load("sys-sans", &["Noto Sans", "DejaVu Sans", "Cantarell", "Liberation Sans"], vec![
+        (Proportional, Highest),
+        (Monospace, Lowest),
+    ]);
+    load("sys-mono", &["Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"], vec![(Monospace, Highest)]);
+    for (name, fams) in [
+        ("sys-dejavu", &["DejaVu Sans"][..]),
+        ("sys-symbols", &["Noto Sans Symbols2", "Noto Sans Symbols"][..]),
+        ("sys-math", &["Noto Sans Math", "DejaVu Math TeX Gyre"][..]),
+    ] {
+        load(name, fams, vec![(Proportional, Lowest), (Monospace, Lowest)]);
     }
 }
