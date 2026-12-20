@@ -14,7 +14,7 @@ escolher o navegador dos cookies e configurar a conta do archive.org.
   360p de reserva que o YouTube entrega quando limita a conexão é recusado e o vídeo
   é tentado de novo na próxima rodada. Sem recodificar (só junta vídeo + áudio em `.mkv`).
 - **Áudio original** em vez das faixas dubladas automaticamente.
-- **Cookies do navegador** (Firefox, Chrome, Chromium, Brave, Edge, LibreWolf, Waterfox,
+- **Cookies do navegador** (Firefox, Chrome, Chromium, Helium, Brave, Edge, LibreWolf, Waterfox,
   versões Flatpak…) lidos a cada rodada, para passar pela verificação anti-robô.
 - **Conta do archive.org** configurada pela interface (a senha não é salva — só as chaves S3 do `ia`).
 - Metadados completos: título, descrição, data original, tags, link do vídeo, thumbnail,

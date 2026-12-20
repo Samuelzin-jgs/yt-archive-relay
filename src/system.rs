@@ -208,6 +208,7 @@ pub fn detect_browsers() -> Vec<(String, String)> {
         ("Chrome", "chrome", cfg.join("google-chrome"), false),
         ("Chrome (Flatpak)", "chrome", flat.join("com.google.Chrome/config/google-chrome"), true),
         ("Chromium", "chromium", cfg.join("chromium"), false),
+        ("Helium", "chromium", cfg.join("net.imput.helium"), true),
         ("Chromium (Flatpak)", "chromium", flat.join("org.chromium.Chromium/config/chromium"), true),
         ("Brave", "brave", cfg.join("BraveSoftware/Brave-Browser"), false),
         ("Brave (Flatpak)", "brave", flat.join("com.brave.Browser/config/BraveSoftware/Brave-Browser"), true),
