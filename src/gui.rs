@@ -38,6 +38,8 @@ pub struct App {
 impl App {
     pub fn new() -> Self {
         let cfg = Config::load();
+        // mantém o agendamento apontando para este executável (ex.: AppImage movido)
+        let _ = system::refresh_schedule(&cfg);
         let (tx, rx) = channel();
         let mut app = Self {
             saved: cfg.clone(),
@@ -66,7 +68,7 @@ impl App {
     }
 
     fn poll(&mut self) {
-        self.status = system::status();
+        self.status = system::status(&self.saved);
         self.stats = relay::stats(&self.saved);
         self.account = system::archive_account();
         self.log_tail = tail(&self.saved.log_path(), 400);
@@ -88,7 +90,7 @@ impl App {
 
     fn save(&mut self) {
         let r = self.cfg.save().and_then(|_| {
-            if self.status.enabled { system::install_units(&self.cfg) } else { Ok(()) }
+            system::refresh_schedule(&self.cfg)
         });
         if r.is_ok() {
             self.saved = self.cfg.clone();
@@ -244,7 +246,7 @@ impl eframe::App for App {
                 if self.status.running {
                     ui.label("⟳ rodando agora");
                     if ui.button("Parar esta rodada").clicked() {
-                        let r = system::stop_run();
+                        let r = system::stop_run(&self.saved);
                         self.report(r, "Rodada interrompida.");
                     }
                 } else if ui.add_enabled(can_on, egui::Button::new("Verificar agora")).clicked() {
@@ -431,6 +433,10 @@ impl App {
             ui.label("Enviar");
             ui.checkbox(&mut self.cfg.upload, "Subir para o archive.org");
             ui.end_row();
+            ui.label("Envios simultâneos");
+            ui.add_enabled(self.cfg.upload, egui::Slider::new(&mut self.cfg.upload_parallel, 1..=8))
+                .on_hover_text("O archive.org limita a velocidade de cada conexão; enviar vários vídeos ao mesmo tempo aproveita melhor a sua internet.");
+            ui.end_row();
             ui.label("Espaço");
             ui.add_enabled(self.cfg.upload, egui::Checkbox::new(&mut self.cfg.delete_after_upload, "Apagar vídeo local depois de enviado"))
                 .on_hover_text("Só apaga quando o MD5 do arquivo no archive.org confere com o local. Thumbnail, legendas e metadados ficam.");
@@ -450,11 +456,11 @@ impl App {
 
         ui.add_space(10.0);
         ui.separator();
-        let mut linger = self.status.linger;
-        if ui
-            .checkbox(&mut linger, "Rodar mesmo sem estar logado no PC")
-            .on_hover_text("loginctl enable-linger")
-            .changed()
+        if let Some(mut linger) = self.status.linger
+            && ui
+                .checkbox(&mut linger, "Rodar mesmo sem estar logado no PC")
+                .on_hover_text("loginctl enable-linger")
+                .changed()
         {
             let r = system::set_linger(linger);
             self.report(r, "Preferência atualizada.");
@@ -473,13 +479,18 @@ impl App {
     }
 }
 
-/// Usa fontes do sistema (via fontconfig): a fonte padrão do egui não tem
-/// vários símbolos (→, ●, ⧸, █, ｜…) que aparecem na interface e no log.
+/// Usa fontes do sistema: a fonte padrão do egui não tem vários símbolos
+/// (→, ●, ⧸, █, ｜…) que aparecem na interface e no log. No Linux procura pelo
+/// fontconfig; no Windows e no macOS, por caminhos conhecidos.
 pub fn install_fonts(ctx: &egui::Context) {
     use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
     use egui::{FontData, FontFamily};
 
     let find = |family: &str| -> Option<std::path::PathBuf> {
+        if family.contains('/') || family.contains('\\') {
+            let p = std::path::PathBuf::from(family);
+            return p.is_file().then_some(p);
+        }
         let out = std::process::Command::new("fc-match")
             .args(["-f", "%{family}\n%{file}", family])
             .output()
@@ -506,16 +517,31 @@ pub fn install_fonts(ctx: &egui::Context) {
     };
     use FontFamily::{Monospace, Proportional};
     use FontPriority::{Highest, Lowest};
-    load("sys-sans", &["Noto Sans", "DejaVu Sans", "Cantarell", "Liberation Sans"], vec![
-        (Proportional, Highest),
-        (Monospace, Lowest),
-    ]);
-    load("sys-mono", &["Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"], vec![(Monospace, Highest)]);
-    for (name, fams) in [
-        ("sys-dejavu", &["DejaVu Sans"][..]),
-        ("sys-symbols", &["Noto Sans Symbols2", "Noto Sans Symbols"][..]),
-        ("sys-math", &["Noto Sans Math", "DejaVu Math TeX Gyre"][..]),
-    ] {
-        load(name, fams, vec![(Proportional, Lowest), (Monospace, Lowest)]);
+    let win = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()) + r"\Fonts\";
+    let w = |f: &str| format!("{win}{f}");
+    let (sans, mono, extra): (Vec<String>, Vec<String>, Vec<Vec<String>>) = if cfg!(windows) {
+        (vec![w("segoeui.ttf")], vec![w("consola.ttf")], vec![vec![w("seguisym.ttf")], vec![w("arialuni.ttf")]])
+    } else if cfg!(target_os = "macos") {
+        let m = |f: &str| f.to_string();
+        (
+            vec![m("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"), m("/System/Library/Fonts/Helvetica.ttc")],
+            vec![m("/System/Library/Fonts/Menlo.ttc"), m("/System/Library/Fonts/Monaco.ttf")],
+            vec![vec![m("/System/Library/Fonts/Apple Symbols.ttf")], vec![m("/System/Library/Fonts/Supplemental/STIXTwoMath.otf")]],
+        )
+    } else {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        (
+            v(&["Noto Sans", "DejaVu Sans", "Cantarell", "Liberation Sans"]),
+            v(&["Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"]),
+            vec![v(&["DejaVu Sans"]), v(&["Noto Sans Symbols2", "Noto Sans Symbols"]), v(&["Noto Sans Math", "DejaVu Math TeX Gyre"])],
+        )
+    };
+    fn refs(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+    load("sys-sans", &refs(&sans), vec![(Proportional, Highest), (Monospace, Lowest)]);
+    load("sys-mono", &refs(&mono), vec![(Monospace, Highest)]);
+    for (i, fams) in extra.iter().enumerate() {
+        load(&format!("sys-extra-{i}"), &refs(fams), vec![(Proportional, Lowest), (Monospace, Lowest)]);
     }
 }

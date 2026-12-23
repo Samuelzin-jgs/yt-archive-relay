@@ -1,12 +1,16 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 mod config;
 mod gui;
 mod relay;
 mod system;
 
 fn main() -> anyhow::Result<()> {
+    system::augment_path();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("run") => relay::run_once(&config::Config::load()),
+        Some("stop") => system::stop_run(&config::Config::load()),
+        Some("now") => system::run_now(&config::Config::load()),
         Some(cmd @ ("on" | "off")) => {
             system::set_enabled(&config::Config::load(), cmd == "on")?;
             println!("relay {}", if cmd == "on" { "ligado" } else { "desligado" });
@@ -18,6 +22,7 @@ fn main() -> anyhow::Result<()> {
             println!("Navegadores: {:#?}", system::detect_browsers());
             println!("Conta archive.org: {:?}", system::archive_account());
             println!("Prefixo: {}", cfg.prefix());
+            println!("Status: {:?}", system::status(&cfg));
             match relay::test_cookies(&cfg) {
                 Ok(s) => println!("Cookies OK: {s}"),
                 Err(e) => println!("Cookies FALHOU: {e:#}"),
@@ -34,7 +39,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some("--help" | "-h") => {
             println!(
-                "yt-archive-relay {}\n\nUso:\n  yt-archive-relay        abre a interface\n  yt-archive-relay run    faz uma rodada (download + envio) e sai\n  yt-archive-relay on     liga o relay (timer do systemd)\n  yt-archive-relay off    desliga o relay\n  yt-archive-relay check  testa cookies, conta e programas\n\nConfiguração: {}",
+                "yt-archive-relay {}\n\nUso:\n  yt-archive-relay        abre a interface\n  yt-archive-relay run    faz uma rodada (download + envio) e sai\n  yt-archive-relay on     liga o relay (timer do systemd)\n  yt-archive-relay off    desliga o relay\n  yt-archive-relay now    dispara uma rodada em segundo plano\n  yt-archive-relay stop   interrompe a rodada em andamento\n  yt-archive-relay check  testa cookies, conta e programas\n\nConfiguração: {}",
                 env!("CARGO_PKG_VERSION"),
                 config::config_path().display()
             );

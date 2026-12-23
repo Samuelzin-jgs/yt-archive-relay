@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Stdio;
+use std::sync::OnceLock;
+
+use crate::system::cmd;
 
 /// Sempre a melhor qualidade: só formatos DASH (nunca o progressivo de 360p
 /// que o YouTube entrega quando limita a conexão) e o áudio original em vez
@@ -18,16 +21,28 @@ pub const OUTPUT_TEMPLATE: &str = "%(upload_date)s - %(title).150B [%(id)s]/%(id
 
 const VIDEO_EXT: &[&str] = &["mkv", "mp4", "webm"];
 
-fn now() -> String {
-    Command::new("date")
-        .arg("+%Y-%m-%d %H:%M:%S")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
+pub fn now() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// Log da rodada: o relay escreve direto no relay.log (funciona igual com
+/// systemd, launchd e o Agendador de Tarefas, que não redirecionam a saída).
+static LOG: OnceLock<fs::File> = OnceLock::new();
+
+fn log_line(msg: &str) {
+    println!("{msg}");
+    if let Some(mut f) = LOG.get() {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Saída para os programas filhos (yt-dlp, ia): o log, ou o terminal.
+fn child_out() -> Stdio {
+    LOG.get().and_then(|f| f.try_clone().ok()).map(Stdio::from).unwrap_or_else(Stdio::inherit)
 }
 
 macro_rules! log {
-    ($($t:tt)*) => {{ println!("[relay {}] {}", now(), format!($($t)*)); let _ = std::io::stdout().flush(); }};
+    ($($t:tt)*) => { log_line(&format!("[relay {}] {}", now(), format!($($t)*))) };
 }
 
 pub fn run_once(cfg: &Config) -> Result<()> {
@@ -42,10 +57,16 @@ pub fn run_once(cfg: &Config) -> Result<()> {
         .write(true)
         .truncate(false)
         .open(cfg.output_dir.join(".relay.lock"))?;
+    if let Ok(f) = OpenOptions::new().create(true).append(true).open(cfg.log_path()) {
+        let _ = LOG.set(f);
+    }
     if lock.try_lock().is_err() {
         log!("outra execução já está rodando; saindo");
         return Ok(());
     }
+    // o PID na trava permite à interface interromper a rodada
+    let _ = (&lock).set_len(0);
+    let _ = writeln!(&lock, "{}", std::process::id());
 
     log!("início — canal {}", cfg.channel_base());
     match download(cfg) {
@@ -92,14 +113,13 @@ const BOT_ERRORS_TO_STOP: usize = 3;
 
 fn download(cfg: &Config) -> Result<Outcome> {
     use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let _ = Command::new("yt-dlp").arg("-U").output();
+    let _ = cmd("yt-dlp").arg("-U").output();
     let base = cfg.channel_base();
-    let mut cmd = Command::new("yt-dlp");
-    cmd.current_dir(&cfg.output_dir)
+    let mut c = cmd("yt-dlp");
+    c.current_dir(&cfg.output_dir)
         .args(ytdlp_cookie_args(cfg))
         .args(["-f", FORMAT, "-S", SORT, "--merge-output-format", "mkv"])
         .args(["--write-info-json", "--write-description", "--write-thumbnail"])
@@ -111,27 +131,26 @@ fn download(cfg: &Config) -> Result<Outcome> {
         .args(["--sleep-interval", "15", "--max-sleep-interval", "45"])
         .args(["--newline", "-o", OUTPUT_TEMPLATE]);
     if cfg.max_per_run > 0 {
-        cmd.args(["--max-downloads", &cfg.max_per_run.to_string()]);
+        c.args(["--max-downloads", &cfg.max_per_run.to_string()]);
     }
-    cmd.arg(format!("{base}/videos"));
+    c.arg(format!("{base}/videos"));
     if cfg.include_shorts {
-        cmd.arg(format!("{base}/shorts"));
+        c.arg(format!("{base}/shorts"));
     }
-    let mut child = cmd.stderr(Stdio::piped()).spawn().context("yt-dlp não encontrado")?;
+    let mut child = c.stdout(child_out()).stderr(Stdio::piped()).spawn().context("yt-dlp não encontrado")?;
 
     // repassa o stderr para o log e conta bloqueios seguidos
     let blocked = Arc::new(AtomicBool::new(false));
     let stderr = child.stderr.take().unwrap();
-    let pid = child.id();
     let flag = blocked.clone();
     let reader = std::thread::spawn(move || {
         let mut streak = 0;
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            eprintln!("{line}");
+            log_line(&line);
             if line.contains("confirm you") && line.contains("not a bot") {
                 streak += 1;
-                if streak >= BOT_ERRORS_TO_STOP && !flag.swap(true, Ordering::SeqCst) {
-                    let _ = Command::new("kill").arg(pid.to_string()).status();
+                if streak >= BOT_ERRORS_TO_STOP {
+                    flag.store(true, Ordering::SeqCst);
                 }
             } else if line.starts_with("ERROR:") {
                 // outro erro não zera nem soma
@@ -140,7 +159,15 @@ fn download(cfg: &Config) -> Result<Outcome> {
             }
         }
     });
-    let status = child.wait()?;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if blocked.load(Ordering::SeqCst) {
+            let _ = child.kill();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    };
     let _ = reader.join();
     Ok(if blocked.load(Ordering::SeqCst) {
         Outcome::Blocked
@@ -181,8 +208,9 @@ fn upload_all(cfg: &Config) -> Result<()> {
     let root = &cfg.output_dir;
     let finished = read_set(&root.join("baixados.txt"), true);
     let done_path = root.join("enviados.txt");
-    let mut done = read_set(&done_path, false);
+    let done = read_set(&done_path, false);
     let prefix = cfg.prefix();
+    let mut jobs: Vec<(String, String, std::process::Command)> = Vec::new();
 
     let mut dirs: Vec<PathBuf> = fs::read_dir(root)?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -226,28 +254,55 @@ fn upload_all(cfg: &Config) -> Result<()> {
             continue;
         }
 
-        log!("enviando {ident}: {}", info["title"].as_str().unwrap_or(""));
-        let mut cmd = Command::new("ia");
-        cmd.arg("upload").arg(&ident).args(&files);
+        let mut up = cmd("ia");
+        up.arg("upload").arg(&ident).args(&files);
         for (k, v) in metadata(cfg, &info) {
-            cmd.arg("-m").arg(format!("{k}:{v}"));
+            up.arg("-m").arg(format!("{k}:{v}"));
         }
-        cmd.args(["--retries", "10", "--sleep", "30", "--checksum"]);
-        let ok = (0..3).any(|attempt| {
-            if attempt > 0 {
-                log!("tentando de novo {ident} (tentativa {})", attempt + 1);
-                std::thread::sleep(std::time::Duration::from_secs(60));
-            }
-            cmd.status().map(|s| s.success()).unwrap_or(false)
-        });
-        if ok {
-            let mut f = OpenOptions::new().create(true).append(true).open(&done_path)?;
-            writeln!(f, "{ident}")?;
-            done.insert(ident);
-        } else {
-            log!("FALHOU o envio de {ident}; tento na próxima rodada");
+        up.args(["--retries", "10", "--sleep", "30", "--checksum"]);
+        let parallel = cfg.upload_parallel.max(1);
+        if parallel > 1 {
+            up.arg("-q"); // barras de progresso de envios simultâneos embaralham o log
         }
+        jobs.push((ident, info["title"].as_str().unwrap_or("").to_string(), up));
     }
+
+    // O archive.org limita a velocidade por conexão: vários itens ao mesmo
+    // tempo aproveitam melhor a banda.
+    jobs.reverse();
+    let queue = std::sync::Mutex::new(jobs);
+    let done_file = std::sync::Mutex::new(done_path);
+    std::thread::scope(|sc| {
+        for _ in 0..cfg.upload_parallel.max(1) {
+            sc.spawn(|| {
+                loop {
+                    let Some((ident, title, mut up)) = queue.lock().unwrap().pop() else { break };
+                    log!("enviando {ident}: {title}");
+                    let ok = (0..3).any(|attempt| {
+                        if attempt > 0 {
+                            log!("tentando de novo {ident} (tentativa {})", attempt + 1);
+                            std::thread::sleep(std::time::Duration::from_secs(60));
+                        }
+                        up.stdout(child_out()).stderr(child_out()).status().map(|s| s.success()).unwrap_or(false)
+                    });
+                    if ok {
+                        let path = done_file.lock().unwrap();
+                        let res = OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&*path)
+                            .and_then(|mut f| writeln!(f, "{ident}"));
+                        match res {
+                            Ok(()) => log!("enviado {ident}"),
+                            Err(e) => log!("ERRO ao registrar {ident} em enviados.txt: {e}"),
+                        }
+                    } else {
+                        log!("FALHOU o envio de {ident}; tento na próxima rodada");
+                    }
+                }
+            });
+        }
+    });
     Ok(())
 }
 
@@ -288,7 +343,7 @@ fn metadata(cfg: &Config, info: &Value) -> Vec<(String, String)> {
 
 /// Testa os cookies: extrai o vídeo mais recente do canal sem baixar.
 pub fn test_cookies(cfg: &Config) -> Result<String> {
-    let out = Command::new("yt-dlp")
+    let out = cmd("yt-dlp")
         .args(ytdlp_cookie_args(cfg))
         .args(["-s", "--playlist-items", "1", "-f", FORMAT, "-S", SORT])
         .args(["--print", "%(title)s — %(resolution)s, áudio: %(format_note)s"])
@@ -340,7 +395,7 @@ fn channel_ids(cfg: &Config) -> Result<HashSet<String>> {
         tabs.push(format!("{base}/shorts"));
     }
     for (i, tab) in tabs.iter().enumerate() {
-        let out = Command::new("yt-dlp")
+        let out = cmd("yt-dlp")
             .args(ytdlp_cookie_args(cfg))
             .args(["--flat-playlist", "--print", "id", tab])
             .output()
@@ -358,7 +413,7 @@ fn channel_ids(cfg: &Config) -> Result<HashSet<String>> {
 
 fn archive_ids(cfg: &Config) -> Result<HashSet<String>> {
     let prefix = format!("{}-", cfg.prefix());
-    let out = Command::new("ia")
+    let out = cmd("ia")
         .args(["search", &format!("identifier:{prefix}*"), "--itemlist"])
         .output()
         .context("ia não encontrado")?;
@@ -393,14 +448,23 @@ pub fn compute_sync(cfg: &Config) -> Result<SyncInfo> {
 }
 
 fn md5_local(p: &Path) -> Option<String> {
-    let out = Command::new("md5sum").arg(p).output().ok()?;
-    out.status.success().then(|| {
-        String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or("").to_string()
-    })
+    use md5::{Digest, Md5};
+    use std::io::Read;
+    let mut f = fs::File::open(p).ok()?;
+    let mut h = Md5::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn md5_remote(ident: &str) -> Option<std::collections::HashMap<String, String>> {
-    let out = Command::new("ia").args(["list", ident, "-c", "name,md5"]).output().ok()?;
+    let out = cmd("ia").args(["list", ident, "-c", "name,md5"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -458,5 +522,16 @@ fn cleanup(cfg: &Config) {
     }
     if freed > 0 {
         log!("limpeza: {:.2} GiB liberados", freed as f64 / (1u64 << 30) as f64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn md5_local_matches_known_value() {
+        let p = std::env::temp_dir().join("yt-archive-relay-md5-test");
+        std::fs::write(&p, b"abc").unwrap();
+        assert_eq!(super::md5_local(&p).as_deref(), Some("900150983cd24fb0d6963f7d28e17f72"));
+        std::fs::remove_file(p).unwrap();
     }
 }

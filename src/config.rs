@@ -31,6 +31,8 @@ pub struct Config {
     pub max_per_run: u32,
     /// Apagar o vídeo local depois de confirmar (MD5) que ele está no archive.org.
     pub delete_after_upload: bool,
+    /// Envios simultâneos ao archive.org (ele limita a velocidade por conexão).
+    pub upload_parallel: u32,
 }
 
 impl Default for Config {
@@ -49,6 +51,7 @@ impl Default for Config {
             upload: true,
             max_per_run: 10,
             delete_after_upload: false,
+            upload_parallel: 3,
         }
     }
 }

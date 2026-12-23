@@ -9,7 +9,10 @@ escolher o navegador dos cookies e configurar a conta do archive.org.
 
 ## Recursos
 
-- **Liga/desliga** com um clique (usa um timer do systemd do usuário, roda em segundo plano).
+- **Liga/desliga** com um clique: roda em segundo plano pelo agendador do sistema
+  (systemd no Linux, launchd no macOS, Agendador de Tarefas no Windows).
+- **Envios simultâneos** ao archive.org (padrão 3): ele limita a velocidade por conexão,
+  então enviar vários vídeos ao mesmo tempo aproveita muito melhor a sua internet.
 - **Melhor qualidade sempre**: maior resolução, fps e HDR; só formatos DASH, então o
   360p de reserva que o YouTube entrega quando limita a conexão é recusado e o vídeo
   é tentado de novo na próxima rodada. Sem recodificar (só junta vídeo + áudio em `.mkv`).
@@ -25,25 +28,48 @@ escolher o navegador dos cookies e configurar a conta do archive.org.
 - Retoma de onde parou (`baixados.txt` / `enviados.txt`) e nunca envia duas vezes.
 - Opção de continuar rodando mesmo sem estar logado no PC (`loginctl enable-linger`).
 
+## Download
+
+Baixe na [página de releases](https://github.com/Samuelzin-jgs/yt-archive-relay/releases/latest):
+
+| Sistema | x86_64 (Intel/AMD) | ARM64 |
+|---|---|---|
+| **Linux** (AppImage) | `yt-archive-relay-linux-x86_64.AppImage` | `yt-archive-relay-linux-aarch64.AppImage` |
+| **Windows** (.exe portátil) | `yt-archive-relay-windows-x86_64.exe` | `yt-archive-relay-windows-arm64.exe` |
+| **macOS** (.app) | `yt-archive-relay-macos-x86_64.zip` | `yt-archive-relay-macos-arm64.zip` (Apple Silicon) |
+
+- **Linux:** `chmod +x yt-archive-relay-*.AppImage` e abra. O agendamento usa o systemd do usuário.
+- **Windows:** é um `.exe` único, sem instalação. O agendamento usa o Agendador de Tarefas
+  (roda enquanto você estiver logado).
+- **macOS:** descompacte e arraste para Aplicativos. O app não é assinado pela Apple: na primeira vez,
+  clique com o botão direito → **Abrir**, ou rode `xattr -dr com.apple.quarantine "/Applications/YT Archive Relay.app"`.
+  O agendamento usa o launchd.
+
 ## Requisitos
 
-Linux com systemd, e no `PATH`:
+O app usa estes programas, que precisam estar instalados:
 
-- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) e `ffmpeg`
-- [`internetarchive`](https://github.com/jjjake/internetarchive) (comando `ia` + módulo Python)
-- Rust (para compilar)
+- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) e [`ffmpeg`](https://ffmpeg.org)
+- Python 3 com a biblioteca [`internetarchive`](https://github.com/jjjake/internetarchive) (comando `ia`)
 
-No Arch: `sudo pacman -S yt-dlp ffmpeg python-internetarchive rust`
+| Sistema | Como instalar |
+|---|---|
+| Arch Linux | `sudo pacman -S yt-dlp ffmpeg python-internetarchive` |
+| Debian/Ubuntu | `sudo apt install ffmpeg pipx && pipx install yt-dlp && pipx install internetarchive` |
+| macOS ([Homebrew](https://brew.sh)) | `brew install yt-dlp ffmpeg internetarchive` |
+| Windows | `winget install yt-dlp.yt-dlp Gyan.FFmpeg Python.Python.3.13` e depois `pip install internetarchive` |
 
-## Instalação
+A interface avisa se faltar algum deles.
+
+## Compilar do código
+
+Requer Rust.
 
 ```bash
 git clone https://github.com/Samuelzin-jgs/yt-archive-relay
 cd yt-archive-relay
-./install.sh
+./install.sh   # Linux: compila e instala em ~/.local
 ```
-
-Instala em `~/.local/bin/yt-archive-relay` e cria o atalho no menu de aplicativos.
 
 ## Uso
 
@@ -57,10 +83,15 @@ yt-archive-relay          abre a interface
 yt-archive-relay on       liga o relay
 yt-archive-relay off      desliga o relay
 yt-archive-relay run      faz uma rodada agora (download + envio) e sai
+yt-archive-relay now      dispara uma rodada em segundo plano
+yt-archive-relay stop     interrompe a rodada em andamento
 yt-archive-relay check    testa cookies, conta e programas
 ```
 
-Configuração em `~/.config/yt-archive-relay/config.toml`; log em `<pasta dos vídeos>/relay.log`.
+Configuração em `config.toml` na pasta de configuração do sistema
+(`~/.config/yt-archive-relay/` no Linux, `~/Library/Application Support/yt-archive-relay/` no macOS,
+`%APPDATA%\yt-archive-relay\` no Windows); log em `<pasta dos vídeos>/relay.log`.
+No Windows os comandos de terminal não mostram saída (o .exe é um app gráfico); veja o log.
 
 Cada vídeo vira `https://archive.org/details/<prefixo>-<id do vídeo>`.
 
