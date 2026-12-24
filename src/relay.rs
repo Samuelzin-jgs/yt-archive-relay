@@ -69,6 +69,7 @@ pub fn run_once(cfg: &Config) -> Result<()> {
     let _ = writeln!(&lock, "{}", std::process::id());
 
     log!("início — canal {}", cfg.channel_base());
+    let _ = fs::write(cfg.output_dir.join(".ultima-rodada"), now());
     // o que já está no archive.org não é baixado nem enviado de novo
     let archived = archive_ids(cfg).unwrap_or_else(|e| {
         log!("não consegui consultar o archive.org ({e:#}); uso só baixados.txt e enviados.txt");

@@ -355,6 +355,11 @@ pub struct Status {
 
 /// Início da última rodada, lido do log.
 fn last_start(cfg: &Config) -> Option<chrono::NaiveDateTime> {
+    let mark = std::fs::read_to_string(cfg.output_dir.join(".ultima-rodada")).unwrap_or_default();
+    if let Ok(t) = chrono::NaiveDateTime::parse_from_str(mark.trim(), "%Y-%m-%d %H:%M:%S") {
+        return Some(t);
+    }
+    // versões antigas não gravavam .ultima-rodada: procura no fim do log
     let data = std::fs::read(cfg.log_path()).ok()?;
     let tail = &data[data.len().saturating_sub(512 * 1024)..];
     String::from_utf8_lossy(tail).lines().rev().find_map(|l| {
