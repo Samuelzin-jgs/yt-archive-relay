@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Channel, Config};
 use crate::{relay, system};
 use eframe::egui;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -9,7 +9,8 @@ enum Msg {
     Error(String),
     LoggedIn(String),
     CookieTest(Result<String, String>),
-    Sync(Result<relay::SyncInfo, String>),
+    /// Fim do recálculo da sincronização (os resultados ficam em sync.json de cada canal).
+    Sync(Result<(), String>),
 }
 
 pub struct App {
@@ -28,7 +29,10 @@ pub struct App {
     cookie_result: Option<Result<String, String>>,
     missing: Vec<&'static str>,
     confirm_logout: bool,
-    sync: Option<relay::SyncInfo>,
+    /// Canal mostrado no log / pasta.
+    sel: usize,
+    /// (canal, sincronização) de cada canal salvo.
+    syncs: Vec<(String, Option<relay::SyncInfo>)>,
     sync_busy: bool,
     sync_error: Option<String>,
     tx: Sender<Msg>,
@@ -57,7 +61,8 @@ impl App {
             cookie_result: None,
             missing: system::missing_tools(),
             confirm_logout: false,
-            sync: None,
+            sel: 0,
+            syncs: Vec::new(),
             sync_busy: false,
             sync_error: None,
             tx,
@@ -68,14 +73,19 @@ impl App {
     }
 
     fn poll(&mut self) {
+        let chans = self.saved.channel_cfgs();
+        self.sel = self.sel.min(chans.len().saturating_sub(1));
         self.status = system::status(&self.saved);
-        self.stats = relay::stats(&self.saved);
+        self.stats = chans.iter().map(relay::stats).fold(relay::Stats::default(), |a, b| relay::Stats {
+            downloaded: a.downloaded + b.downloaded,
+            uploaded: a.uploaded + b.uploaded,
+        });
         self.account = system::archive_account();
-        self.log_tail = tail(&self.saved.log_path(), 400);
-        self.sync = relay::load_sync(&self.saved);
+        self.log_tail = chans.get(self.sel).map(|c| tail(&c.log_path(), 400)).unwrap_or_default();
+        self.syncs = chans.iter().map(|c| (c.prefix(), relay::load_sync(c))).collect();
         self.last_poll = Instant::now();
         // recalcula sozinho a cada 15 min (o relay também atualiza ao fim de cada rodada)
-        let stale = relay::sync_age(&self.saved).is_none_or(|a| a > 15 * 60);
+        let stale = chans.iter().any(|c| relay::sync_age(c).is_none_or(|a| a > 15 * 60));
         if stale && self.sync_error.is_none() {
             self.refresh_sync();
         }
@@ -99,63 +109,67 @@ impl App {
     }
 
     fn refresh_sync(&mut self) {
-        if self.sync_busy || self.saved.channel_url.trim().is_empty() {
+        let chans = self.saved.channel_cfgs();
+        if self.sync_busy || chans.is_empty() {
             return;
         }
         self.sync_busy = true;
         self.sync_error = None;
-        let cfg = self.saved.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Sync(relay::compute_sync(&cfg).map_err(|e| format!("{e:#}"))));
+            let errs: Vec<String> = chans
+                .iter()
+                .filter_map(|c| relay::compute_sync(c).err().map(|e| format!("{}: {e:#}", c.prefix())))
+                .collect();
+            let _ = tx.send(Msg::Sync(if errs.is_empty() { Ok(()) } else { Err(errs.join(" · ")) }));
         });
     }
 
     fn sync_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.strong("Sincronização");
-            match &self.sync {
-                Some(s) if s.channel > 0 => {
-                    let frac = s.archived as f32 / s.channel as f32;
-                    let done = s.archived >= s.channel;
-                    let color = if done {
-                        egui::Color32::from_rgb(60, 180, 90)
-                    } else {
-                        egui::Color32::from_rgb(70, 130, 220)
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_width(ui.available_width() - 150.0)
-                            .fill(color)
-                            .text(format!(
-                                "{} de {} vídeos no archive.org ({:.0}%)",
-                                s.archived,
-                                s.channel,
-                                frac * 100.0
-                            )),
-                    );
-                }
-                _ => {
-                    ui.label(egui::RichText::new("ainda não calculada").weak());
-                }
-            }
             if self.sync_busy {
                 ui.spinner();
-            } else if ui.button("Atualizar").on_hover_text("Consulta o canal e o archive.org agora").clicked() {
+            } else if ui.button("Atualizar").on_hover_text("Consulta os canais e o archive.org agora").clicked() {
                 self.refresh_sync();
             }
         });
-        if let Some(s) = &self.sync {
-            let falta = s.channel.saturating_sub(s.archived);
-            ui.label(
-                egui::RichText::new(format!(
-                    "No canal: {}  ·  No archive.org: {}  ·  Baixados: {}  ·  Faltam: {}  ·  verificado em {}",
-                    s.channel, s.archived, s.local, falta, s.checked
-                ))
-                .small()
-                .weak(),
-            );
-        }
+        egui::Grid::new("syncs").num_columns(3).spacing([8.0, 2.0]).show(ui, |ui| {
+            for (name, sync) in &self.syncs {
+                ui.label(name);
+                match sync {
+                    Some(s) if s.channel > 0 => {
+                        let frac = s.archived as f32 / s.channel as f32;
+                        let color = if s.archived >= s.channel {
+                            egui::Color32::from_rgb(60, 180, 90)
+                        } else {
+                            egui::Color32::from_rgb(70, 130, 220)
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width((ui.available_width() - 330.0).max(200.0))
+                                .fill(color)
+                                .text(format!("{} de {} no archive.org ({:.0}%)", s.archived, s.channel, frac * 100.0)),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "baixados {} · faltam {} · {}",
+                                s.local,
+                                s.channel.saturating_sub(s.archived),
+                                s.checked.get(5..16).unwrap_or(&s.checked)
+                            ))
+                            .small()
+                            .weak(),
+                        );
+                    }
+                    _ => {
+                        ui.label(egui::RichText::new("ainda não calculada").weak());
+                        ui.label("");
+                    }
+                }
+                ui.end_row();
+            }
+        });
         if let Some(e) = &self.sync_error {
             ui.colored_label(egui::Color32::from_rgb(220, 80, 80), format!("Sincronização: {e}"));
         }
@@ -190,10 +204,8 @@ impl eframe::App for App {
         while let Ok(m) = self.rx.try_recv() {
             if let Msg::Sync(r) = m {
                 self.sync_busy = false;
-                match r {
-                    Ok(s) => self.sync = Some(s),
-                    Err(e) => self.sync_error = Some(e),
-                }
+                self.sync_error = r.err();
+                self.poll();
                 continue;
             }
             self.busy = false;
@@ -234,7 +246,7 @@ impl eframe::App for App {
                 };
                 ui.label(egui::RichText::new(label).strong().size(18.0).color(color));
                 let btn = if on { "Desligar relay" } else { "Ligar relay" };
-                let can_on = on || !self.saved.channel_url.trim().is_empty();
+                let can_on = on || !self.saved.channel_cfgs().is_empty();
                 if ui.add_enabled(can_on, egui::Button::new(egui::RichText::new(btn).size(16.0))).clicked() {
                     if self.cfg != self.saved {
                         self.save();
@@ -245,7 +257,7 @@ impl eframe::App for App {
                 }
                 if self.status.running {
                     ui.label("⟳ rodando agora");
-                    if ui.button("Parar esta rodada").clicked() {
+                    if ui.button("Parar rodada").clicked() {
                         let r = system::stop_run(&self.saved);
                         self.report(r, "Rodada interrompida.");
                     }
@@ -281,10 +293,24 @@ impl eframe::App for App {
         });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            let chans = self.saved.channel_cfgs();
             ui.horizontal(|ui| {
                 ui.strong("Log");
-                if ui.button("Abrir pasta dos vídeos").clicked() {
-                    system::open_path(&self.saved.output_dir);
+                if chans.len() > 1 {
+                    let cur = chans.get(self.sel).map(|c| c.prefix()).unwrap_or_default();
+                    egui::ComboBox::from_id_salt("logsel").selected_text(cur).show_ui(ui, |ui| {
+                        for (i, c) in chans.iter().enumerate() {
+                            if ui.selectable_label(self.sel == i, c.prefix()).clicked() {
+                                self.sel = i;
+                                self.log_tail = tail(&c.log_path(), 400);
+                            }
+                        }
+                    });
+                }
+                if let Some(c) = chans.get(self.sel)
+                    && ui.button("Abrir pasta dos vídeos").clicked()
+                {
+                    system::open_path(&c.output_dir);
                 }
             });
             egui::ScrollArea::both().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
@@ -299,19 +325,43 @@ impl eframe::App for App {
 impl App {
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         ui.add_space(6.0);
-        ui.strong("Canal do YouTube");
-        egui::Grid::new("canal").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-            ui.label("URL do canal");
-            ui.add(egui::TextEdit::singleline(&mut self.cfg.channel_url).hint_text("https://www.youtube.com/@meucanal"));
-            ui.end_row();
-            ui.label("Pasta");
-            ui.horizontal(|ui| {
-                let mut s = self.cfg.output_dir.display().to_string();
-                if ui.text_edit_singleline(&mut s).changed() {
-                    self.cfg.output_dir = s.into();
-                }
+        ui.strong("Canais do YouTube");
+        ui.label(egui::RichText::new("Cada canal roda em paralelo, com pasta, log e itens próprios no archive.org.").small().weak());
+        let mut remove = None;
+        for (i, ch) in self.cfg.channels.iter_mut().enumerate() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                egui::Grid::new(("canal", i)).num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                    ui.label("URL");
+                    ui.add(egui::TextEdit::singleline(&mut ch.url).hint_text("https://www.youtube.com/@meucanal"));
+                    ui.end_row();
+                    ui.label("Pasta");
+                    let mut s = ch.output_dir.display().to_string();
+                    let hint = Config::default_dir(&ch.url).display().to_string();
+                    if ui.add(egui::TextEdit::singleline(&mut s).hint_text(hint)).changed() {
+                        ch.output_dir = s.into();
+                    }
+                    ui.end_row();
+                    ui.label("Prefixo");
+                    let probe = Config { channel_url: ch.url.clone(), ..Default::default() };
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut ch.id_prefix).hint_text(probe.prefix()).desired_width(150.0))
+                            .on_hover_text("Itens no archive.org: <prefixo>-<id do vídeo>");
+                        if ui.button("Remover").on_hover_text("Só tira da lista; não apaga vídeos nem itens").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                    ui.end_row();
+                });
             });
-            ui.end_row();
+        }
+        if let Some(i) = remove {
+            self.cfg.channels.remove(i);
+        }
+        if ui.button("+ Adicionar canal").clicked() {
+            self.cfg.channels.push(Channel::default());
+        }
+        ui.add_space(6.0);
+        egui::Grid::new("geral").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
             ui.label("Verificar a cada");
             ui.add(egui::Slider::new(&mut self.cfg.interval_min, 5..=360).suffix(" min"));
             ui.end_row();
@@ -357,9 +407,11 @@ impl App {
             if ui.button("↻").on_hover_text("Procurar navegadores de novo").clicked() {
                 self.browsers = system::detect_browsers();
             }
-            let can = !self.busy && !self.cfg.channel_url.trim().is_empty();
-            if ui.add_enabled(can, egui::Button::new("Testar cookies")).clicked() {
-                let cfg = self.cfg.clone();
+            let first = self.cfg.channel_cfgs().into_iter().next();
+            let can = !self.busy && first.is_some();
+            if ui.add_enabled(can, egui::Button::new("Testar cookies")).on_hover_text("Testa com o primeiro canal").clicked()
+                && let Some(cfg) = first
+            {
                 self.cookie_result = None;
                 self.spawn(move || Msg::CookieTest(relay::test_cookies(&cfg).map_err(|e| format!("{e:#}"))));
             }
@@ -435,15 +487,11 @@ impl App {
             ui.end_row();
             ui.label("Envios simultâneos");
             ui.add_enabled(self.cfg.upload, egui::Slider::new(&mut self.cfg.upload_parallel, 1..=8))
-                .on_hover_text("O archive.org limita a velocidade de cada conexão; enviar vários vídeos ao mesmo tempo aproveita melhor a sua internet.");
+                .on_hover_text("Por canal. O archive.org limita a velocidade de cada conexão, mas com conexões demais começa a dar timeout.");
             ui.end_row();
             ui.label("Espaço");
             ui.add_enabled(self.cfg.upload, egui::Checkbox::new(&mut self.cfg.delete_after_upload, "Apagar vídeo local depois de enviado"))
                 .on_hover_text("Só apaga quando o MD5 do arquivo no archive.org confere com o local. Thumbnail, legendas e metadados ficam.");
-            ui.end_row();
-            ui.label("Prefixo do item");
-            let hint = self.cfg.prefix();
-            ui.add(egui::TextEdit::singleline(&mut self.cfg.id_prefix).hint_text(hint));
             ui.end_row();
             ui.label("Coleção");
             ui.text_edit_singleline(&mut self.cfg.collection);
@@ -452,7 +500,6 @@ impl App {
             ui.text_edit_singleline(&mut self.cfg.language);
             ui.end_row();
         });
-        ui.label(egui::RichText::new(format!("Itens: archive.org/details/{}-<id do vídeo>", self.cfg.prefix())).small().weak());
 
         ui.add_space(10.0);
         ui.separator();

@@ -8,7 +8,13 @@ fn main() -> anyhow::Result<()> {
     system::augment_path();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("run") => relay::run_once(&config::Config::load()),
+        Some("run") => {
+            let only = match (args.get(1).map(String::as_str), args.get(2)) {
+                (Some("--channel"), Some(i)) => Some(i.parse()?),
+                _ => None,
+            };
+            relay::run_all(&config::Config::load(), only)
+        }
         Some("stop") => system::stop_run(&config::Config::load()),
         Some("now") => system::run_now(&config::Config::load()),
         Some(cmd @ ("on" | "off")) => {
@@ -21,15 +27,17 @@ fn main() -> anyhow::Result<()> {
             println!("Programas faltando: {:?}", system::missing_tools());
             println!("Navegadores: {:#?}", system::detect_browsers());
             println!("Conta archive.org: {:?}", system::archive_account());
-            println!("Prefixo: {}", cfg.prefix());
             println!("Status: {:?}", system::status(&cfg));
-            match relay::test_cookies(&cfg) {
-                Ok(s) => println!("Cookies OK: {s}"),
-                Err(e) => println!("Cookies FALHOU: {e:#}"),
-            }
-            match relay::compute_sync(&cfg) {
-                Ok(s) => println!("Sincronização: {} de {} no archive.org ({} baixados)", s.archived, s.channel, s.local),
-                Err(e) => println!("Sincronização FALHOU: {e:#}"),
+            for ch in cfg.channel_cfgs() {
+                println!("\n== {} (prefixo {}, pasta {})", ch.channel_base(), ch.prefix(), ch.output_dir.display());
+                match relay::test_cookies(&ch) {
+                    Ok(s) => println!("Cookies OK: {s}"),
+                    Err(e) => println!("Cookies FALHOU: {e:#}"),
+                }
+                match relay::compute_sync(&ch) {
+                    Ok(s) => println!("Sincronização: {} de {} no archive.org ({} baixados)", s.archived, s.channel, s.local),
+                    Err(e) => println!("Sincronização FALHOU: {e:#}"),
+                }
             }
             Ok(())
         }
@@ -39,7 +47,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some("--help" | "-h") => {
             println!(
-                "yt-archive-relay {}\n\nUso:\n  yt-archive-relay        abre a interface\n  yt-archive-relay run    faz uma rodada (download + envio) e sai\n  yt-archive-relay on     liga o relay (timer do systemd)\n  yt-archive-relay off    desliga o relay\n  yt-archive-relay now    dispara uma rodada em segundo plano\n  yt-archive-relay stop   interrompe a rodada em andamento\n  yt-archive-relay check  testa cookies, conta e programas\n\nConfiguração: {}",
+                "yt-archive-relay {}\n\nUso:\n  yt-archive-relay        abre a interface\n  yt-archive-relay run    faz uma rodada de todos os canais e sai\n  yt-archive-relay on     liga o relay (timer do systemd)\n  yt-archive-relay off    desliga o relay\n  yt-archive-relay now    dispara uma rodada em segundo plano\n  yt-archive-relay stop   interrompe a rodada em andamento\n  yt-archive-relay check  testa cookies, conta e programas\n\nConfiguração: {}",
                 env!("CARGO_PKG_VERSION"),
                 config::config_path().display()
             );

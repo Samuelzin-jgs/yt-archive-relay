@@ -69,7 +69,12 @@ pub fn run_once(cfg: &Config) -> Result<()> {
     let _ = writeln!(&lock, "{}", std::process::id());
 
     log!("início — canal {}", cfg.channel_base());
-    match download(cfg) {
+    // o que já está no archive.org não é baixado nem enviado de novo
+    let archived = archive_ids(cfg).unwrap_or_else(|e| {
+        log!("não consegui consultar o archive.org ({e:#}); uso só baixados.txt e enviados.txt");
+        HashSet::new()
+    });
+    match download(cfg, &archived) {
         Ok(Outcome::Done) => log!("download concluído"),
         Ok(Outcome::Limit) => log!("limite de {} vídeos por rodada atingido; o resto vai na próxima", cfg.max_per_run),
         Ok(Outcome::Blocked) => log!("YouTube pediu verificação anti-robô {BOT_ERRORS_TO_STOP}x seguidas; rodada interrompida, tento de novo na próxima"),
@@ -77,9 +82,9 @@ pub fn run_once(cfg: &Config) -> Result<()> {
         Err(e) => log!("falha ao rodar o yt-dlp: {e:#}"),
     }
     if cfg.upload {
-        upload_all(cfg)?;
+        upload_all(cfg, &archived)?;
         if cfg.delete_after_upload {
-            cleanup(cfg);
+            cleanup(cfg, &archived);
         }
     }
     match compute_sync(cfg) {
@@ -88,6 +93,35 @@ pub fn run_once(cfg: &Config) -> Result<()> {
     }
     log!("fim");
     drop(lock);
+    Ok(())
+}
+
+/// Uma rodada de todos os canais: cada canal num processo próprio, em
+/// paralelo (cada um com sua trava, seu log e seu grupo de processos).
+pub fn run_all(cfg: &Config, only: Option<usize>) -> Result<()> {
+    let chans = cfg.channel_cfgs();
+    if chans.is_empty() {
+        bail!("nenhum canal configurado");
+    }
+    if let Some(i) = only {
+        return run_once(chans.get(i).context("canal inexistente")?);
+    }
+    if chans.len() == 1 {
+        return run_once(&chans[0]);
+    }
+    let mut children = Vec::new();
+    for i in 0..chans.len() {
+        let mut c = std::process::Command::new(crate::system::self_exe());
+        c.args(["run", "--channel", &i.to_string()]).stdin(Stdio::null());
+        crate::system::own_group(&mut c);
+        match c.spawn() {
+            Ok(ch) => children.push(ch),
+            Err(e) => eprintln!("não consegui iniciar o canal {}: {e}", chans[i].channel_base()),
+        }
+    }
+    for mut ch in children {
+        let _ = ch.wait();
+    }
     Ok(())
 }
 
@@ -111,7 +145,42 @@ enum Outcome {
 /// Erros seguidos de verificação anti-robô antes de interromper a rodada.
 const BOT_ERRORS_TO_STOP: usize = 3;
 
-fn download(cfg: &Config) -> Result<Outcome> {
+/// Arquivo de controle do yt-dlp: baixados.txt mais os vídeos já no archive.org.
+/// Os baixados de verdade voltam para baixados.txt no fim.
+const SKIP_FILE: &str = ".pular.txt";
+
+fn skip_list(baixados: &str, archived: &HashSet<String>) -> String {
+    let mut out = baixados.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let known: HashSet<&str> = baixados.lines().filter_map(|l| l.split_whitespace().last()).collect();
+    let mut extra: Vec<&String> = archived.iter().filter(|id| !known.contains(id.as_str())).collect();
+    extra.sort();
+    for id in extra {
+        out.push_str(&format!("youtube {id}\n"));
+    }
+    out
+}
+
+fn download(cfg: &Config, archived: &HashSet<String>) -> Result<Outcome> {
+    let baixados_path = cfg.output_dir.join("baixados.txt");
+    let skip_path = cfg.output_dir.join(SKIP_FILE);
+    let before = skip_list(&fs::read_to_string(&baixados_path).unwrap_or_default(), archived);
+    fs::write(&skip_path, &before)?;
+    let res = run_ytdlp(cfg);
+    // o yt-dlp só acrescenta linhas: o que passou de `before` foi baixado agora
+    let after = fs::read_to_string(&skip_path).unwrap_or_default();
+    let new = after.get(before.len()..).unwrap_or("");
+    if !new.trim().is_empty() {
+        let mut f = OpenOptions::new().create(true).append(true).open(&baixados_path)?;
+        f.write_all(new.as_bytes())?;
+    }
+    let _ = fs::remove_file(&skip_path);
+    res
+}
+
+fn run_ytdlp(cfg: &Config) -> Result<Outcome> {
     use std::io::{BufRead, BufReader};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,7 +194,7 @@ fn download(cfg: &Config) -> Result<Outcome> {
         .args(["--write-info-json", "--write-description", "--write-thumbnail"])
         .args(["--convert-thumbnails", "jpg", "--write-subs", "--write-auto-subs"])
         .args(["--sub-langs", &cfg.sub_langs, "--embed-metadata"])
-        .args(["--download-archive", "baixados.txt", "--no-overwrites", "--ignore-errors"])
+        .args(["--download-archive", SKIP_FILE, "--no-overwrites", "--ignore-errors"])
         // pausas generosas: muitos pedidos seguidos fazem o YouTube bloquear a sessão
         .args(["--sleep-requests", "2", "--sleep-subtitles", "5"])
         .args(["--sleep-interval", "15", "--max-sleep-interval", "45"])
@@ -204,7 +273,7 @@ pub fn stats(cfg: &Config) -> Stats {
     }
 }
 
-fn upload_all(cfg: &Config) -> Result<()> {
+fn upload_all(cfg: &Config, archived: &HashSet<String>) -> Result<()> {
     let root = &cfg.output_dir;
     let finished = read_set(&root.join("baixados.txt"), true);
     let done_path = root.join("enviados.txt");
@@ -235,6 +304,10 @@ fn upload_all(cfg: &Config) -> Result<()> {
         let Some(vid) = info["id"].as_str() else { continue };
         let ident = format!("{prefix}-{vid}");
         if done.contains(&ident) || !finished.contains(vid) {
+            continue;
+        }
+        if archived.contains(vid) {
+            log!("pulando {ident}: já existe no archive.org");
             continue;
         }
         let mut files: Vec<PathBuf> = fs::read_dir(&dir)?
@@ -414,7 +487,8 @@ fn channel_ids(cfg: &Config) -> Result<HashSet<String>> {
 fn archive_ids(cfg: &Config) -> Result<HashSet<String>> {
     let prefix = format!("{}-", cfg.prefix());
     let out = cmd("ia")
-        .args(["search", &format!("identifier:{prefix}*"), "--itemlist"])
+        // só itens com vídeo: um envio que falhou deixa o item só com descrição/legendas
+        .args(["search", &format!("identifier:{prefix}* AND format:(Matroska OR MPEG4 OR WebM)"), "--itemlist"])
         .output()
         .context("ia não encontrado")?;
     if !out.status.success() {
@@ -478,7 +552,7 @@ fn md5_remote(ident: &str) -> Option<std::collections::HashMap<String, String>> 
 
 /// Apaga o vídeo local dos itens já enviados, mas só quando o MD5 do arquivo
 /// no archive.org confere com o local. Metadados, thumbnail e legendas ficam.
-fn cleanup(cfg: &Config) {
+fn cleanup(cfg: &Config, archived: &HashSet<String>) {
     let root = &cfg.output_dir;
     let prefix = format!("{}-", cfg.prefix());
     let sent = read_set(&root.join("enviados.txt"), false);
@@ -490,7 +564,7 @@ fn cleanup(cfg: &Config) {
             continue;
         };
         let ident = format!("{prefix}{vid}");
-        if !sent.contains(&ident) {
+        if !sent.contains(&ident) && !archived.contains(&vid) {
             continue;
         }
         let videos: Vec<PathBuf> = fs::read_dir(&dir)
@@ -527,6 +601,13 @@ fn cleanup(cfg: &Config) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skip_list_adds_only_missing_archived_ids() {
+        let archived: std::collections::HashSet<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(super::skip_list("youtube a", &archived), "youtube a\nyoutube b\n");
+        assert_eq!(super::skip_list("", &Default::default()), "");
+    }
+
     #[test]
     fn md5_local_matches_known_value() {
         let p = std::env::temp_dir().join("yt-archive-relay-md5-test");

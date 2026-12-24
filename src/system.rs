@@ -277,6 +277,20 @@ pub fn set_enabled(cfg: &Config, on: bool) -> Result<()> {
     }
 }
 
+/// Põe o processo num grupo próprio, para poder parar ele junto com os filhos.
+pub fn own_group(c: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000 | 0x0000_0200); // sem janela, novo grupo
+    }
+}
+
 fn lock_path(cfg: &Config) -> PathBuf {
     cfg.output_dir.join(".relay.lock")
 }
@@ -287,29 +301,34 @@ pub fn is_running(cfg: &Config) -> bool {
     f.try_lock().is_err()
 }
 
-/// Dispara uma rodada agora, em segundo plano e independente da interface.
+/// Dispara uma rodada agora (todos os canais), em segundo plano e independente da interface.
 pub fn run_now(cfg: &Config) -> Result<()> {
-    if is_running(cfg) {
+    let chans = cfg.channel_cfgs();
+    if chans.iter().all(is_running) {
         return Ok(());
     }
     let mut c = Command::new(self_exe());
     c.arg("run").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        c.process_group(0); // grupo próprio: dá para parar a rodada com os filhos
-    }
+    own_group(&mut c);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000 | 0x0000_0200 | 0x0000_0008); // sem janela, novo grupo, desanexado
+        c.creation_flags(0x0800_0000 | 0x0000_0200 | 0x0000_0008); // + desanexado
     }
     c.spawn().context("não consegui iniciar a rodada")?;
     Ok(())
 }
 
-/// Interrompe a rodada em andamento (com o yt-dlp/ia que ela abriu).
+/// Interrompe as rodadas em andamento de todos os canais.
 pub fn stop_run(cfg: &Config) -> Result<()> {
+    for ch in cfg.channel_cfgs() {
+        stop_channel(&ch)?;
+    }
+    Ok(())
+}
+
+/// Interrompe a rodada de um canal (com o yt-dlp/ia que ela abriu).
+fn stop_channel(cfg: &Config) -> Result<()> {
     let pid = std::fs::read_to_string(lock_path(cfg)).unwrap_or_default();
     let pid = pid.trim();
     if pid.is_empty() || !is_running(cfg) {
@@ -347,7 +366,8 @@ fn last_start(cfg: &Config) -> Option<chrono::NaiveDateTime> {
 
 pub fn status(cfg: &Config) -> Status {
     let enabled = sched::is_enabled();
-    let last = last_start(cfg);
+    let chans = cfg.channel_cfgs();
+    let last = chans.iter().filter_map(last_start).max();
     let fmt = |t: chrono::NaiveDateTime| t.format("%d/%m %H:%M").to_string();
     let next = match (enabled, last) {
         (true, Some(t)) => format!("~{}", fmt(t + chrono::Duration::minutes(cfg.interval_min.max(5) as i64))),
@@ -356,7 +376,7 @@ pub fn status(cfg: &Config) -> Status {
     };
     Status {
         enabled,
-        running: is_running(cfg),
+        running: chans.iter().any(is_running),
         next,
         last: last.map(fmt).unwrap_or_else(|| "—".into()),
         linger: linger(),

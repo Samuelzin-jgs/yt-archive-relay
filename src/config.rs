@@ -2,19 +2,35 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Um canal espelhado. Cada canal roda numa rodada própria, em paralelo.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Channel {
+    /// URL do canal, ex.: https://www.youtube.com/@meucanal
+    pub url: String,
+    /// Pasta onde os vídeos desse canal ficam guardados.
+    pub output_dir: PathBuf,
+    /// Prefixo do identificador no archive.org (vazio = o @handle do canal).
+    pub id_prefix: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
-    /// URL do canal, ex.: https://www.youtube.com/@meucanal
+    /// Canais espelhados.
+    pub channels: Vec<Channel>,
+    // Canal da rodada atual. Não vão para o arquivo (só eram usados antes da
+    // lista de canais e são migrados para `channels` ao carregar).
+    #[serde(skip_serializing)]
     pub channel_url: String,
-    /// Pasta onde os vídeos ficam guardados.
+    #[serde(skip_serializing)]
     pub output_dir: PathBuf,
     /// Valor de --cookies-from-browser do yt-dlp (ex.: "firefox" ou
     /// "firefox:/caminho/do/perfil"). Vazio = sem cookies.
     pub cookies_browser: String,
     /// Intervalo entre verificações, em minutos.
     pub interval_min: u32,
-    /// Prefixo do identificador no archive.org: <prefixo>-<id do vídeo>.
+    #[serde(skip_serializing)]
     pub id_prefix: String,
     /// Coleção do archive.org.
     pub collection: String,
@@ -39,6 +55,7 @@ impl Default for Config {
     fn default() -> Self {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         Self {
+            channels: Vec::new(),
             channel_url: String::new(),
             output_dir: home.join("Videos").join("yt-archive-relay"),
             cookies_browser: "firefox".into(),
@@ -65,10 +82,43 @@ pub fn config_path() -> PathBuf {
 
 impl Config {
     pub fn load() -> Self {
-        std::fs::read_to_string(config_path())
+        let mut c: Self = std::fs::read_to_string(config_path())
             .ok()
             .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        c.migrate();
+        c
+    }
+
+    /// Configuração antiga, de um canal só, vira o primeiro item de `channels`.
+    fn migrate(&mut self) {
+        if self.channels.is_empty() && !self.channel_url.trim().is_empty() {
+            self.channels.push(Channel {
+                url: std::mem::take(&mut self.channel_url),
+                output_dir: self.output_dir.clone(),
+                id_prefix: std::mem::take(&mut self.id_prefix),
+            });
+        }
+    }
+
+    /// Pasta padrão para um canal novo.
+    pub fn default_dir(url: &str) -> PathBuf {
+        let probe = Config { channel_url: url.into(), ..Default::default() };
+        dirs::home_dir().unwrap_or_default().join("Videos").join("yt-archive-relay").join(probe.prefix())
+    }
+
+    /// Configuração completa de cada canal (com URL, pasta e prefixo preenchidos).
+    pub fn channel_cfgs(&self) -> Vec<Config> {
+        self.channels
+            .iter()
+            .filter(|c| !c.url.trim().is_empty())
+            .map(|c| Config {
+                channel_url: c.url.clone(),
+                output_dir: if c.output_dir.as_os_str().is_empty() { Self::default_dir(&c.url) } else { c.output_dir.clone() },
+                id_prefix: c.id_prefix.clone(),
+                ..self.clone()
+            })
+            .collect()
     }
 
     pub fn save(&self) -> Result<()> {
@@ -106,5 +156,25 @@ impl Config {
 
     pub fn log_path(&self) -> PathBuf {
         self.output_dir.join("relay.log")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_single_channel_config() {
+        let old = "channel_url = \"https://www.youtube.com/@a\"\noutput_dir = \"/x/a\"\nid_prefix = \"pa\"\n";
+        let mut c: Config = toml::from_str(old).unwrap();
+        c.migrate();
+        let cfgs = c.channel_cfgs();
+        assert_eq!(cfgs.len(), 1);
+        assert_eq!(cfgs[0].channel_url, "https://www.youtube.com/@a");
+        assert_eq!(cfgs[0].output_dir, PathBuf::from("/x/a"));
+        assert_eq!(cfgs[0].prefix(), "pa");
+        // e ao salvar não sobra o formato antigo
+        let saved = toml::to_string(&c).unwrap();
+        assert!(!saved.contains("channel_url") && saved.contains("[[channels]]"));
     }
 }
