@@ -101,10 +101,10 @@ impl Config {
         }
     }
 
-    /// Pasta padrão para um canal novo.
+    /// Pasta padrão para um canal novo: ~/Videos/yt-archive-relay/yt/<canal>.
     pub fn default_dir(url: &str) -> PathBuf {
         let probe = Config { channel_url: url.into(), ..Default::default() };
-        dirs::home_dir().unwrap_or_default().join("Videos").join("yt-archive-relay").join(probe.prefix())
+        dirs::home_dir().unwrap_or_default().join("Videos").join("yt-archive-relay").join("yt").join(probe.prefix())
     }
 
     /// Configuração completa de cada canal (com URL, pasta e prefixo preenchidos).

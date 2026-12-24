@@ -11,7 +11,8 @@ escolher o navegador dos cookies e configurar a conta do archive.org.
 
 - **Liga/desliga** com um clique: roda em segundo plano pelo agendador do sistema
   (systemd no Linux, launchd no macOS, Agendador de Tarefas no Windows).
-- **Vários canais** ao mesmo tempo: cada canal roda em paralelo, com pasta, log, barra de
+- **Vários canais** ao mesmo tempo: cada canal roda em paralelo, com pasta própria
+  (padrão `~/Videos/yt-archive-relay/yt/<canal>`), log, barra de
   sincronização e itens próprios no archive.org (`<prefixo>-<id do vídeo>`).
 - **Resincronização**: o que já está no archive.org (com vídeo) não é baixado nem enviado de novo.
 - **Envios simultâneos** ao archive.org (padrão 3): ele limita a velocidade por conexão,
