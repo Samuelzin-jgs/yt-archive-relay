@@ -31,6 +31,19 @@ escolher o navegador dos cookies e configurar a conta do archive.org.
 - **Libera espaço** (opcional): apaga o vídeo local depois que o MD5 do arquivo no archive.org confere com o local.
 - Retoma de onde parou (`baixados.txt` / `enviados.txt`) e nunca envia duas vezes.
 - Opção de continuar rodando mesmo sem estar logado no PC (`loginctl enable-linger`).
+- **Atualização automática** (a partir da 0.3.0): baixa a release nova do GitHub, confere se ela roda e
+  troca o executável sozinha (checa ao abrir o app e, nas rodadas, no máximo a cada 6 h). Pode desligar nas configurações
+  ou atualizar na mão com `yt-archive-relay update`.
+
+> **Dica (Linux): upload bem mais rápido com BBR.** O archive.org fica longe (~180 ms) e o controle de
+> congestionamento padrão (cubic) derruba a velocidade a cada pacote perdido. Ligando o BBR, cada envio
+> passou de ~200 KB/s para ~9 MB/s nos nossos testes:
+>
+> ```
+> printf 'tcp_bbr\n' | sudo tee /etc/modules-load.d/bbr.conf
+> printf 'net.core.default_qdisc = fq\nnet.ipv4.tcp_congestion_control = bbr\n' | sudo tee /etc/sysctl.d/99-bbr.conf
+> sudo modprobe tcp_bbr && sudo sysctl --system
+> ```
 
 ## Download
 
@@ -90,6 +103,7 @@ yt-archive-relay run      faz uma rodada agora (download + envio) e sai
 yt-archive-relay now      dispara uma rodada em segundo plano
 yt-archive-relay stop     interrompe a rodada em andamento
 yt-archive-relay check    testa cookies, conta e programas
+yt-archive-relay update   instala a versão mais nova do GitHub
 ```
 
 Configuração em `config.toml` na pasta de configuração do sistema

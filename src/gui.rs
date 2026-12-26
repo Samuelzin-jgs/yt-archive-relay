@@ -69,6 +69,17 @@ impl App {
             rx,
         };
         app.poll();
+        if app.saved.auto_update {
+            let tx = app.tx.clone();
+            std::thread::spawn(move || {
+                if let Ok(Some(tag)) = crate::update::newer() {
+                    let _ = tx.send(match crate::update::install(&tag) {
+                        Ok(()) => Msg::Info(format!("Atualizado para {tag}. Feche e abra o app para usar a versão nova.")),
+                        Err(e) => Msg::Error(format!("Atualização para {tag} falhou: {e:#}")),
+                    });
+                }
+            });
+        }
         app
     }
 
@@ -231,6 +242,11 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.heading("YT → archive.org relay");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let dirty = self.cfg != self.saved;
+                    let txt = if dirty { "Salvar mudanças" } else { "Tudo salvo" };
+                    if ui.add_enabled(dirty, egui::Button::new(egui::RichText::new(txt).strong().size(16.0))).clicked() {
+                        self.save();
+                    }
                     if self.busy {
                         ui.spinner();
                     }
@@ -262,6 +278,9 @@ impl eframe::App for App {
                         self.report(r, "Rodada interrompida.");
                     }
                 } else if ui.add_enabled(can_on, egui::Button::new("Verificar agora")).clicked() {
+                    if self.cfg != self.saved {
+                        self.save();
+                    }
                     let r = system::run_now(&self.saved);
                     self.report(r, "Verificação iniciada.");
                 }
@@ -492,6 +511,10 @@ impl App {
             ui.label("Espaço");
             ui.add_enabled(self.cfg.upload, egui::Checkbox::new(&mut self.cfg.delete_after_upload, "Apagar vídeo local depois de enviado"))
                 .on_hover_text("Só apaga quando o MD5 do arquivo no archive.org confere com o local. Thumbnail, legendas e metadados ficam.");
+            ui.end_row();
+            ui.label("Atualizações");
+            ui.checkbox(&mut self.cfg.auto_update, format!("Atualizar sozinho (versão atual {})", env!("CARGO_PKG_VERSION")))
+                .on_hover_text("Baixa e instala as versões novas publicadas no GitHub. A rodada checa no máximo a cada 6 horas.");
             ui.end_row();
             ui.label("Coleção");
             ui.text_edit_singleline(&mut self.cfg.collection);

@@ -49,6 +49,8 @@ pub struct Config {
     pub delete_after_upload: bool,
     /// Envios simultâneos ao archive.org (ele limita a velocidade por conexão).
     pub upload_parallel: u32,
+    /// Baixar e instalar sozinho as versões novas publicadas no GitHub.
+    pub auto_update: bool,
 }
 
 impl Default for Config {
@@ -69,6 +71,7 @@ impl Default for Config {
             max_per_run: 10,
             delete_after_upload: false,
             upload_parallel: 3,
+            auto_update: true,
         }
     }
 }

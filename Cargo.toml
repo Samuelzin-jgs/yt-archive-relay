@@ -1,6 +1,6 @@
 [package]
 name = "yt-archive-relay"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Espelha automaticamente um canal do YouTube no archive.org, na melhor qualidade e com o áudio original"
 license = "MIT"

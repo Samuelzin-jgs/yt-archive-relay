@@ -3,6 +3,7 @@ mod config;
 mod gui;
 mod relay;
 mod system;
+mod update;
 
 fn main() -> anyhow::Result<()> {
     system::augment_path();
@@ -13,7 +14,25 @@ fn main() -> anyhow::Result<()> {
                 (Some("--channel"), Some(i)) => Some(i.parse()?),
                 _ => None,
             };
-            relay::run_all(&config::Config::load(), only)
+            let cfg = config::Config::load();
+            if only.is_none() && cfg.auto_update {
+                match update::auto() {
+                    Ok(Some(tag)) => eprintln!("atualizado para {tag}"),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("atualização automática falhou: {e:#}"),
+                }
+            }
+            relay::run_all(&cfg, only)
+        }
+        Some("update") => {
+            match update::newer()? {
+                Some(tag) => {
+                    update::install(&tag)?;
+                    println!("atualizado para {tag}");
+                }
+                None => println!("já está na versão mais nova ({})", env!("CARGO_PKG_VERSION")),
+            }
+            Ok(())
         }
         Some("stop") => system::stop_run(&config::Config::load()),
         Some("now") => system::run_now(&config::Config::load()),
@@ -47,7 +66,7 @@ fn main() -> anyhow::Result<()> {
         }
         Some("--help" | "-h") => {
             println!(
-                "yt-archive-relay {}\n\nUso:\n  yt-archive-relay        abre a interface\n  yt-archive-relay run    faz uma rodada de todos os canais e sai\n  yt-archive-relay on     liga o relay (timer do systemd)\n  yt-archive-relay off    desliga o relay\n  yt-archive-relay now    dispara uma rodada em segundo plano\n  yt-archive-relay stop   interrompe a rodada em andamento\n  yt-archive-relay check  testa cookies, conta e programas\n\nConfiguração: {}",
+                "yt-archive-relay {}\n\nUso:\n  yt-archive-relay        abre a interface\n  yt-archive-relay run    faz uma rodada de todos os canais e sai\n  yt-archive-relay on     liga o relay (timer do systemd)\n  yt-archive-relay off    desliga o relay\n  yt-archive-relay now    dispara uma rodada em segundo plano\n  yt-archive-relay stop   interrompe a rodada em andamento\n  yt-archive-relay check  testa cookies, conta e programas\n  yt-archive-relay update instala a versão mais nova do GitHub\n\nConfiguração: {}",
                 env!("CARGO_PKG_VERSION"),
                 config::config_path().display()
             );
